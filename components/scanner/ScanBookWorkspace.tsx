@@ -24,14 +24,19 @@ import {
   getOfflineCachedMetadata,
   saveOfflineDraft,
 } from "@/services/offlineSyncService";
+import { mergeMultipleMetadata } from "@/lib/metadata/normalize";
+import { ocrExtractionToNormalizedMetadata } from "@/services/bookOcrParser";
 import type {
   BarcodeFormat,
   BookLookupResponse,
   ExcelBookEntry,
   LibrarySettings,
+  LookupStatus,
   MetadataConflict,
   MetadataSource,
   NormalizedBookMetadata,
+  OcrExtractionResult,
+  ProviderStatus,
   ScannerMode,
   SessionDefaultsConfig,
   VerificationStatus,
@@ -135,6 +140,8 @@ export function ScanBookWorkspace({
     Record<string, MetadataSource | "manual">
   >({});
   const [conflicts, setConflicts] = React.useState<MetadataConflict[]>([]);
+  const [lowConfidenceFields, setLowConfidenceFields] = React.useState<string[]>([]);
+  const [lastMetadata, setLastMetadata] = React.useState<NormalizedBookMetadata | null>(null);
   const [existingCopiesCount, setExistingCopiesCount] = React.useState(0);
   const [verificationStatus, setVerificationStatus] =
     React.useState<VerificationStatus>("pending_verification");
@@ -144,6 +151,8 @@ export function ScanBookWorkspace({
     rawBarcode: string;
     detectedFormat: BarcodeFormat;
     isIsbn: boolean;
+    lookupStatus?: LookupStatus;
+    providerStatuses?: ProviderStatus[];
     warnings: string[];
   } | null>(null);
   const [formErrors, setFormErrors] = React.useState<
@@ -194,7 +203,9 @@ export function ScanBookWorkspace({
       base.page = meta.page_count ? String(meta.page_count) : "";
       base.edition = meta.edition ?? "";
       base.volume = meta.volume ?? "";
-      base.isbn13 = meta.isbn_13 ?? "";
+      base.isbn13 =
+        meta.isbn_13 ??
+        (notFoundState?.lookupStatus === "invalid_checksum" ? options.scannedBarcode : "");
       base.publisherName = meta.publisher_name ?? "";
       base.publisherYear = meta.publisher_year ?? "";
       base.publisherPlace = meta.publisher_place ?? "";
@@ -207,15 +218,20 @@ export function ScanBookWorkspace({
       setDescription(meta.description ?? null);
       setLanguage(meta.language ?? null);
       setCoverUrl(meta.cover_url ?? null);
+      setLastMetadata(meta);
       setMetadataSource(meta.metadata_source);
       setFieldSources(meta.field_sources ?? {});
       setConflicts(meta.conflicts ?? []);
+      setLowConfidenceFields(meta.lowConfidenceFields ?? []);
       setExistingCopiesCount(options.existingCopies ?? 0);
       setLinkBarcodeMapping(Boolean(options.linkMapping));
       setRawScannedBarcode(options.scannedBarcode);
       setDetectedFormat(options.format);
       setVerificationStatus(
-        meta.conflicts.length === 0 && meta.title && meta.authors.length > 0
+        meta.conflicts.length === 0 &&
+          (!meta.lowConfidenceFields || meta.lowConfidenceFields.length === 0) &&
+          meta.title &&
+          meta.authors.length > 0
           ? "verified"
           : "pending_verification"
       );
@@ -223,7 +239,108 @@ export function ScanBookWorkspace({
       setFormErrors({});
       setShowForm(true);
     },
-    [accessionNumber, sessionDefaults, settings]
+    [accessionNumber, notFoundState?.lookupStatus, sessionDefaults, settings]
+  );
+
+  const handleApplyOcrExtraction = React.useCallback(
+    (extraction: OcrExtractionResult) => {
+      const ocrMeta = ocrExtractionToNormalizedMetadata(extraction);
+      const existingMeta = lastMetadata;
+      const merged = mergeMultipleMetadata([existingMeta, ocrMeta]) ?? ocrMeta;
+      const ocrTag: MetadataSource =
+        extraction.engine === "gemini_vision"
+          ? "gemini_vision"
+          : extraction.engine === "tesseract+gemini"
+            ? "ocr_merged"
+            : "ocr";
+
+      const nextSources: Record<string, MetadataSource | "manual"> = {
+        ...fieldSources,
+        ...merged.field_sources,
+      };
+      const nextConflicts: MetadataConflict[] = [...merged.conflicts];
+
+      // Preserve the scanned barcode verbatim when its ISBN checksum was invalid
+      let resolvedIsbn13 = entry.isbn13;
+      if (!resolvedIsbn13 && merged.isbn_13) {
+        resolvedIsbn13 = merged.isbn_13;
+        nextSources.isbn_13 = ocrTag;
+      } else if (resolvedIsbn13 && merged.isbn_13 && resolvedIsbn13 !== merged.isbn_13) {
+        if (notFoundState?.lookupStatus === "invalid_checksum") {
+          nextConflicts.push({
+            field: "isbn_13",
+            label: "ISBN 13",
+            values: [
+              { source: "manual", value: resolvedIsbn13 },
+              { source: ocrTag, value: merged.isbn_13 },
+            ],
+          });
+        } else {
+          resolvedIsbn13 = merged.isbn_13;
+          nextSources.isbn_13 = ocrTag;
+        }
+      }
+
+      if (extraction.callNumber?.value) nextSources.call_number = ocrTag;
+      if (extraction.invoicePrice?.value) nextSources.price = ocrTag;
+      if (extraction.billNumber?.value) nextSources.bill_number = ocrTag;
+      if (extraction.billDate?.value) nextSources.bill_date = ocrTag;
+
+      setEntry((prev) => ({
+        ...prev,
+        accessionNumber: prev.accessionNumber || accessionNumber.trim(),
+        title: merged.title || prev.title,
+        subTitle: merged.subtitle || prev.subTitle,
+        author1: merged.authors?.[0] || prev.author1,
+        auth2: merged.authors?.[1] || prev.auth2,
+        auth3: merged.authors?.[2] || prev.auth3,
+        callNumber: extraction.callNumber?.value || prev.callNumber,
+        page: merged.page_count ? String(merged.page_count) : prev.page,
+        // Never treat printed cover MRP as purchase price; only accept Purchase Invoice price
+        price: extraction.invoicePrice?.value || prev.price,
+        edition: merged.edition || prev.edition,
+        volume: merged.volume || prev.volume,
+        isbn13: resolvedIsbn13,
+        publisherName: merged.publisher_name || prev.publisherName,
+        publisherYear: merged.publisher_year || prev.publisherYear,
+        publisherPlace: merged.publisher_place || prev.publisherPlace,
+        subjectName: merged.subjects?.[0] || prev.subjectName,
+        keyword: merged.keywords?.length ? merged.keywords.join(", ") : prev.keyword,
+        billNumber: extraction.billNumber?.value || prev.billNumber,
+        billDate: extraction.billDate?.value || prev.billDate,
+      }));
+
+      if (merged.isbn_10 && !isbn10) {
+        setIsbn10(merged.isbn_10);
+      }
+      if (merged.authors && merged.authors.length > 3) {
+        setExtraAuthors(merged.authors.slice(3));
+      }
+
+      setLastMetadata(merged);
+      setMetadataSource(existingMeta ? "merged" : ocrTag);
+      setFieldSources(nextSources);
+      setConflicts(nextConflicts);
+      setLowConfidenceFields(extraction.lowConfidenceFields ?? merged.lowConfidenceFields ?? []);
+      setLinkBarcodeMapping(true);
+      setVerificationStatus("pending_verification");
+      setShowForm(true);
+
+      if (extraction.detectedMrp && !extraction.invoicePrice?.value) {
+        toast({
+          title: "OCR Applied (MRP Kept Separate)",
+          description: `Cover MRP (${extraction.detectedMrp}) was not copied into Price (#9). Enter library purchase price manually or scan a Purchase Invoice.`,
+          variant: "info",
+        });
+      } else {
+        toast({
+          title: "Book Photo OCR Applied",
+          description: "Review extracted fields and confidence warnings below before saving.",
+          variant: "success",
+        });
+      }
+    },
+    [accessionNumber, entry.isbn13, fieldSources, isbn10, lastMetadata, notFoundState?.lookupStatus, toast]
   );
 
   const logScanEvent = React.useCallback(
@@ -284,7 +401,7 @@ export function ScanBookWorkspace({
       const localValidation = validateBarcode(rawBarcode, hintedFormat);
       onStatsUpdate?.((s) => ({ ...s, totalScanned: s.totalScanned + 1 }));
 
-      if (!localValidation.isValid) {
+      if (!localValidation.isValid && !localValidation.checksumFailed) {
         onStatsUpdate?.((s) => ({ ...s, failedLookups: s.failedLookups + 1 }));
         toast({
           title: "Invalid Barcode",
@@ -354,7 +471,7 @@ export function ScanBookWorkspace({
         );
         const data = (await res.json()) as BookLookupResponse;
 
-        if (!res.ok || data.error) {
+        if (!res.ok || (data.error && !data.lookupStatus)) {
           onStatsUpdate?.((s) => ({ ...s, failedLookups: s.failedLookups + 1 }));
           toast({
             title: "Barcode Lookup Issue",
@@ -441,24 +558,57 @@ export function ScanBookWorkspace({
           }
         } else {
           onStatsUpdate?.((s) => ({ ...s, failedLookups: s.failedLookups + 1 }));
+          const partial = data.metadata ?? null;
           const blank = applySessionDefaults(
             createEmptyExcelBookEntry(accessionNumber.trim(), settings.default_timezone),
             settings,
             sessionDefaults
           );
-          blank.isbn13 = data.isbn13 ?? "";
+          if (partial) {
+            blank.title = partial.title ?? "";
+            blank.subTitle = partial.subtitle ?? "";
+            blank.author1 = partial.authors?.[0] ?? "";
+            blank.auth2 = partial.authors?.[1] ?? "";
+            blank.auth3 = partial.authors?.[2] ?? "";
+            blank.page = partial.page_count ? String(partial.page_count) : "";
+            blank.edition = partial.edition ?? "";
+            blank.volume = partial.volume ?? "";
+            blank.isbn13 =
+              partial.isbn_13 ??
+              data.isbn13 ??
+              (data.lookupStatus === "invalid_checksum" ? localValidation.rawBarcode : "");
+            blank.publisherName = partial.publisher_name ?? "";
+            blank.publisherYear = partial.publisher_year ?? "";
+            blank.publisherPlace = partial.publisher_place ?? "";
+            blank.subjectName = partial.subjects?.[0] ?? "";
+            blank.keyword = (partial.keywords?.length ? partial.keywords : partial.subjects ?? []).join(
+              ", "
+            );
+          } else {
+            blank.isbn13 =
+              data.isbn13 ??
+              (data.lookupStatus === "invalid_checksum" ? localValidation.rawBarcode : "");
+          }
+
           setEntry(blank);
-          setIsbn10(data.isbn10 ?? null);
-          setExtraAuthors([]);
-          setCoverUrl(null);
-          setMetadataSource("none");
-          setFieldSources({});
-          setConflicts([]);
+          setIsbn10(partial?.isbn_10 ?? data.isbn10 ?? null);
+          setExtraAuthors(partial?.authors?.slice(3) ?? []);
+          setCoverUrl(partial?.cover_url ?? null);
+          setLastMetadata(partial);
+          setMetadataSource(partial?.metadata_source ?? "none");
+          setFieldSources(partial?.field_sources ?? {});
+          setConflicts(partial?.conflicts ?? []);
+          setLowConfidenceFields(partial?.lowConfidenceFields ?? []);
+          setRawScannedBarcode(localValidation.rawBarcode);
+          setDetectedFormat(data.detectedFormat);
+          setLinkBarcodeMapping(true);
           setVerificationStatus("pending_verification");
           setNotFoundState({
             rawBarcode: localValidation.rawBarcode,
             detectedFormat: data.detectedFormat,
             isIsbn: data.isIsbn,
+            lookupStatus: data.lookupStatus ?? "not_found",
+            providerStatuses: data.providerStatuses ?? [],
             warnings: data.warnings ?? [],
           });
           setShowForm(true);
@@ -474,9 +624,39 @@ export function ScanBookWorkspace({
         }
       } catch {
         onStatsUpdate?.((s) => ({ ...s, failedLookups: s.failedLookups + 1 }));
+        const blank = applySessionDefaults(
+          createEmptyExcelBookEntry(accessionNumber.trim(), settings.default_timezone),
+          settings,
+          sessionDefaults
+        );
+        blank.isbn13 = localValidation.isbn13 ?? (localValidation.checksumFailed ? localValidation.rawBarcode : "");
+        setEntry(blank);
+        setIsbn10(localValidation.isbn10 ?? null);
+        setExtraAuthors([]);
+        setCoverUrl(null);
+        setLastMetadata(null);
+        setMetadataSource("none");
+        setFieldSources({});
+        setConflicts([]);
+        setLowConfidenceFields([]);
+        setRawScannedBarcode(localValidation.rawBarcode);
+        setDetectedFormat(localValidation.format);
+        setLinkBarcodeMapping(true);
+        setVerificationStatus("pending_verification");
+        setNotFoundState({
+          rawBarcode: localValidation.rawBarcode,
+          detectedFormat: localValidation.format,
+          isIsbn: Boolean(localValidation.isbn13 || localValidation.checksumFailed),
+          lookupStatus: "network_error",
+          providerStatuses: [],
+          warnings: [
+            "Network request to book lookup API failed. Retry search, scan book photos, or enter details manually.",
+          ],
+        });
+        setShowForm(true);
         toast({
-          title: "Lookup Error",
-          description: "Unable to contact lookup service. Enter book details manually.",
+          title: "Lookup Network Error",
+          description: "Unable to contact lookup service. Use Retry Search or Scan Book Photos below.",
           variant: "error",
         });
       } finally {
@@ -512,6 +692,8 @@ export function ScanBookWorkspace({
       setDetectedFormat(null);
       setLinkBarcodeMapping(false);
       setConflicts([]);
+      setLowConfidenceFields([]);
+      setLastMetadata(null);
       setFormErrors({});
       setCoverUrl(null);
       setMetadataSource("none");
@@ -855,7 +1037,13 @@ export function ScanBookWorkspace({
           rawBarcode={notFoundState.rawBarcode}
           detectedFormat={notFoundState.detectedFormat}
           isIsbn={notFoundState.isIsbn}
+          lookupStatus={notFoundState.lookupStatus}
+          providerStatuses={notFoundState.providerStatuses}
           warnings={notFoundState.warnings}
+          onRetrySearch={() =>
+            void handleBarcodeCaptured(notFoundState.rawBarcode, notFoundState.detectedFormat)
+          }
+          onApplyOcrExtraction={handleApplyOcrExtraction}
           onSelectResult={(meta, shouldLink) =>
             populateFromMetadata(meta, {
               scannedBarcode: notFoundState.rawBarcode,
@@ -899,6 +1087,7 @@ export function ScanBookWorkspace({
             }}
             fieldSources={fieldSources}
             conflicts={conflicts}
+            lowConfidenceFields={lowConfidenceFields}
             extraAuthors={extraAuthors}
             settings={settings}
             verificationStatus={verificationStatus}

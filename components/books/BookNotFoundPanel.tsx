@@ -1,20 +1,87 @@
 "use client";
 
 import * as React from "react";
-import { AlertCircle, Search, Link2, FileEdit, Loader2, BookOpen } from "lucide-react";
+import {
+  AlertCircle,
+  Search,
+  Link2,
+  FileEdit,
+  Loader2,
+  BookOpen,
+  RotateCw,
+  Camera,
+  Upload,
+} from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import type { BarcodeFormat, NormalizedBookMetadata } from "@/types";
+import { BookPhotoScanner } from "@/components/scanner/BookPhotoScanner";
+import type {
+  BarcodeFormat,
+  LookupStatus,
+  NormalizedBookMetadata,
+  OcrExtractionResult,
+  ProviderStatus,
+} from "@/types";
+
+const LOOKUP_STATUS_META: Record<
+  LookupStatus,
+  { heading: string; badge: string; tone: "error" | "warning" }
+> = {
+  invalid_checksum: {
+    heading: "Invalid ISBN Checksum (Original Barcode Preserved)",
+    badge: "Invalid Checksum",
+    tone: "error",
+  },
+  api_auth_error: {
+    heading: "External API Authentication Failure",
+    badge: "API Auth Error",
+    tone: "error",
+  },
+  api_quota_exceeded: {
+    heading: "External API Quota Exceeded",
+    badge: "Quota Exceeded",
+    tone: "warning",
+  },
+  network_error: {
+    heading: "Network Failure While Querying Catalogues",
+    badge: "Network Error",
+    tone: "error",
+  },
+  non_isbn_unmapped: {
+    heading: "Unmapped Non-ISBN Barcode",
+    badge: "Non-ISBN Barcode",
+    tone: "warning",
+  },
+  incomplete_metadata: {
+    heading: "Incomplete Book Metadata Retrieved",
+    badge: "Incomplete Metadata",
+    tone: "warning",
+  },
+  not_found: {
+    heading: "Book Not Found in Online Catalogues",
+    badge: "Not Found",
+    tone: "warning",
+  },
+  found: {
+    heading: "Book Found",
+    badge: "Found",
+    tone: "warning",
+  },
+};
 
 export function BookNotFoundPanel({
   accessionNumber,
   rawBarcode,
   detectedFormat,
   isIsbn,
+  lookupStatus = "not_found",
+  providerStatuses = [],
   warnings = [],
+  onRetrySearch,
   onSelectResult,
+  onApplyOcrExtraction,
   onManualEntry,
   onSavePending,
 }: {
@@ -22,13 +89,20 @@ export function BookNotFoundPanel({
   rawBarcode: string;
   detectedFormat: BarcodeFormat;
   isIsbn: boolean;
+  lookupStatus?: LookupStatus;
+  providerStatuses?: ProviderStatus[];
   warnings?: string[];
+  onRetrySearch: () => void;
   onSelectResult: (metadata: NormalizedBookMetadata, linkMapping: boolean) => void;
+  onApplyOcrExtraction: (extraction: OcrExtractionResult) => void;
   onManualEntry: () => void;
   onSavePending: () => void;
 }) {
   const [searchQuery, setSearchQuery] = React.useState("");
-  const [searchType, setSearchType] = React.useState<"general" | "title" | "author">("title");
+  const [searchType, setSearchType] = React.useState<
+    "title" | "author" | "publisher" | "isbn" | "edition" | "general"
+  >("title");
+  const [editionFilter, setEditionFilter] = React.useState("");
   const [searching, setSearching] = React.useState(false);
   const [localResults, setLocalResults] = React.useState<
     Array<NormalizedBookMetadata & { bookId: string }>
@@ -36,18 +110,32 @@ export function BookNotFoundPanel({
   const [externalResults, setExternalResults] = React.useState<NormalizedBookMetadata[]>([]);
   const [searchError, setSearchError] = React.useState<string | null>(null);
   const [hasSearched, setHasSearched] = React.useState(false);
+  const [showAltSearch, setShowAltSearch] = React.useState(true);
+  const [photoScannerMode, setPhotoScannerMode] = React.useState<
+    "closed" | "camera" | "upload"
+  >("closed");
 
-  const handleSearch = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!searchQuery.trim()) return;
+  const searchInputRef = React.useRef<HTMLInputElement | null>(null);
+  const statusMeta = LOOKUP_STATUS_META[lookupStatus] ?? LOOKUP_STATUS_META.not_found;
+
+  const runSearch = async (
+    queryText: string,
+    type: "title" | "author" | "publisher" | "isbn" | "edition" | "general"
+  ) => {
+    if (!queryText.trim()) return;
     setSearching(true);
     setSearchError(null);
     setHasSearched(true);
     try {
-      const res = await fetch(
-        `/api/books/lookup?q=${encodeURIComponent(searchQuery.trim())}&type=${searchType}`,
-        { cache: "no-store" }
-      );
+      const params = new URLSearchParams({
+        q: queryText.trim(),
+        type,
+      });
+      if (editionFilter.trim()) params.set("edition", editionFilter.trim());
+
+      const res = await fetch(`/api/books/lookup?${params.toString()}`, {
+        cache: "no-store",
+      });
       if (!res.ok) {
         const body = (await res.json().catch(() => ({}))) as { error?: string };
         setSearchError(body.error ?? "Search failed.");
@@ -66,79 +154,206 @@ export function BookNotFoundPanel({
     }
   };
 
+  const handleSearch = (e: React.FormEvent) => {
+    e.preventDefault();
+    void runSearch(searchQuery, searchType);
+  };
+
   return (
     <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-5 space-y-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="flex items-start gap-3">
-          <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-[#D97706]" />
+          <AlertCircle
+            className={`mt-0.5 h-5 w-5 shrink-0 ${
+              statusMeta.tone === "error" ? "text-[#DC2626]" : "text-[#D97706]"
+            }`}
+          />
           <div>
-            <h3 className="text-base font-semibold text-[#0F172A]">
-              Book Not Found for Barcode{" "}
-              <span className="font-mono text-[#065F46]">{rawBarcode}</span>
-            </h3>
-            <p className="mt-0.5 text-xs text-[#64748B]">
-              Accession Number <strong className="font-mono text-[#0F172A]">{accessionNumber}</strong>{" "}
-              and barcode (<Badge variant="secondary">{detectedFormat}</Badge>) have been
-              preserved. No unrelated book was guessed or auto-filled.
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="text-base font-semibold text-[#0F172A]">
+                {statusMeta.heading}
+              </h3>
+              <Badge variant={statusMeta.tone === "error" ? "error" : "warning"}>
+                {statusMeta.badge}
+              </Badge>
+            </div>
+            <p className="mt-1 text-xs text-[#64748B]">
+              Accession Number{" "}
+              <strong className="font-mono text-[#0F172A]">{accessionNumber}</strong> and scanned
+              barcode{" "}
+              <strong className="font-mono text-[#065F46]">{rawBarcode}</strong> (
+              <Badge variant="secondary">{detectedFormat}</Badge>) are preserved verbatim.
             </p>
           </div>
         </div>
+
+        {/* 5 Explicit Fallback Actions */}
         <div className="flex flex-wrap gap-2">
+          <Button type="button" size="sm" variant="outline" onClick={onRetrySearch}>
+            <RotateCw className="h-3.5 w-3.5" />
+            <span>Retry Search</span>
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => {
+              setShowAltSearch(true);
+              setTimeout(() => searchInputRef.current?.focus(), 40);
+            }}
+          >
+            <Search className="h-3.5 w-3.5" />
+            <span>Search by Title</span>
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant={photoScannerMode === "camera" ? "default" : "outline"}
+            onClick={() => setPhotoScannerMode("camera")}
+          >
+            <Camera className="h-3.5 w-3.5" />
+            <span>Scan Book Photos</span>
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant={photoScannerMode === "upload" ? "default" : "outline"}
+            onClick={() => setPhotoScannerMode("upload")}
+          >
+            <Upload className="h-3.5 w-3.5" />
+            <span>Upload Book Images</span>
+          </Button>
           <Button type="button" size="sm" variant="outline" onClick={onManualEntry}>
             <FileEdit className="h-3.5 w-3.5" />
-            <span>Enter All Details Manually</span>
+            <span>Enter Details Manually</span>
           </Button>
           <Button type="button" size="sm" variant="secondary" onClick={onSavePending}>
-            <span>Save as Pending Verification</span>
+            <span>Save Pending</span>
           </Button>
         </div>
       </div>
 
+      {/* Per-provider Diagnostics */}
+      {providerStatuses.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {providerStatuses.map((ps) => (
+            <Badge
+              key={ps.provider}
+              variant={
+                ps.status === "found"
+                  ? "success"
+                  : ps.status === "not_found"
+                    ? "secondary"
+                    : ps.status === "quota_exceeded"
+                      ? "warning"
+                      : "error"
+              }
+              title={ps.message ?? ps.status}
+              className="text-[11px]"
+            >
+              {ps.label}: {ps.status.replace("_", " ")}
+            </Badge>
+          ))}
+        </div>
+      )}
+
       {warnings.length > 0 && (
-        <ul className="space-y-1 rounded-lg bg-white/80 p-3 text-xs text-amber-900 border border-amber-200">
+        <ul className="space-y-1 rounded-lg bg-white/90 p-3 text-xs text-amber-900 border border-amber-200">
           {warnings.map((w, idx) => (
             <li key={idx}>• {w}</li>
           ))}
         </ul>
       )}
 
-      {/* Search by Title / Author / Local Catalogue */}
-      <form onSubmit={handleSearch} className="flex flex-col gap-2 sm:flex-row">
-        <Select
-          value={searchType}
-          onChange={(e) => setSearchType(e.target.value as "general" | "title" | "author")}
-          className="sm:w-44"
-        >
-          <option value="title">Search by Title</option>
-          <option value="author">Search by Author</option>
-          <option value="general">General Search</option>
-        </Select>
-        <Input
-          value={searchQuery}
-          onChange={(e) => setSearchQuery(e.target.value)}
-          placeholder="Search local catalogue, Google Books, or Open Library..."
-          className="flex-1 bg-white"
+      {/* AI Book Photo Scanner (Tesseract.js + Optional Gemini Vision) */}
+      {photoScannerMode !== "closed" && (
+        <BookPhotoScanner
+          initialCaptureMode={photoScannerMode}
+          onApplyExtraction={onApplyOcrExtraction}
+          onSearchWithExtracted={(q, t) => {
+            setShowAltSearch(true);
+            setSearchQuery(q);
+            setSearchType(t);
+            void runSearch(q, t);
+          }}
         />
-        <Button type="submit" disabled={searching || !searchQuery.trim()}>
-          {searching ? (
-            <Loader2 className="h-4 w-4 animate-spin" />
-          ) : (
-            <Search className="h-4 w-4" />
-          )}
-          <span>Search</span>
-        </Button>
-      </form>
+      )}
+
+      {/* Multi-field Alternative Search */}
+      {showAltSearch && (
+        <form onSubmit={handleSearch} className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+          <div className="sm:col-span-3">
+            <Select
+              aria-label="Alternative search field"
+              value={searchType}
+              onChange={(e) =>
+                setSearchType(
+                  e.target.value as
+                    | "title"
+                    | "author"
+                    | "publisher"
+                    | "isbn"
+                    | "edition"
+                    | "general"
+                )
+              }
+            >
+              <option value="title">Search by Title</option>
+              <option value="author">Search by Author</option>
+              <option value="publisher">Search by Publisher</option>
+              <option value="isbn">Search by ISBN</option>
+              <option value="edition">Search by Edition</option>
+              <option value="general">All Fields</option>
+            </Select>
+          </div>
+          <div className="sm:col-span-5">
+            <Input
+              ref={searchInputRef}
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Enter title, author, publisher, or ISBN..."
+              className="bg-white"
+            />
+          </div>
+          <div className="sm:col-span-2">
+            <Input
+              value={editionFilter}
+              onChange={(e) => setEditionFilter(e.target.value)}
+              placeholder="Edition (opt.)"
+              className="bg-white"
+            />
+          </div>
+          <div className="sm:col-span-2">
+            <Button
+              type="submit"
+              disabled={searching || !searchQuery.trim()}
+              className="w-full"
+            >
+              {searching ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Search className="h-4 w-4" />
+              )}
+              <span>Search</span>
+            </Button>
+          </div>
+        </form>
+      )}
 
       {searchError && (
         <p className="text-xs font-medium text-[#DC2626]">{searchError}</p>
       )}
 
-      {hasSearched && !searching && localResults.length === 0 && externalResults.length === 0 && (
-        <p className="text-xs text-[#64748B]">
-          No matching titles found. Use &ldquo;Enter All Details Manually&rdquo; below to record
-          this book cleanly.
-        </p>
-      )}
+      {hasSearched &&
+        !searching &&
+        localResults.length === 0 &&
+        externalResults.length === 0 && (
+          <p className="text-xs text-[#64748B]">
+            No matching editions found across Local Catalogue, Google Books, Open Library, Internet
+            Archive, or Crossref. Try &ldquo;Scan Book Photos&rdquo; or &ldquo;Enter Details
+            Manually&rdquo;.
+          </p>
+        )}
 
       {localResults.length > 0 && (
         <div className="space-y-2">
@@ -152,19 +367,22 @@ export function BookNotFoundPanel({
                 className="flex items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-white p-3"
               >
                 <div className="min-w-0">
-                  <p className="truncate text-sm font-semibold text-[#0F172A]">{item.title}</p>
+                  <p className="truncate text-sm font-semibold text-[#0F172A]">
+                    {item.title}
+                  </p>
                   <p className="truncate text-xs text-[#64748B]">
                     {item.authors.join(", ") || "Unknown Author"} ·{" "}
+                    {item.edition ? `${item.edition} · ` : ""}
                     {item.isbn_13 || "No ISBN"}
                   </p>
                 </div>
                 <Button
                   type="button"
                   size="sm"
-                  onClick={() => onSelectResult(item, !isIsbn)}
+                  onClick={() => onSelectResult(item, true)}
                 >
                   <Link2 className="h-3.5 w-3.5" />
-                  <span>{isIsbn ? "Use Record" : "Link Barcode"}</span>
+                  <span>{isIsbn ? "Use & Link" : "Link Barcode"}</span>
                 </Button>
               </div>
             ))}
@@ -175,7 +393,7 @@ export function BookNotFoundPanel({
       {externalResults.length > 0 && (
         <div className="space-y-2">
           <p className="text-xs font-semibold uppercase tracking-wide text-[#64748B]">
-            External Database Suggestions — Verify Edition Carefully ({externalResults.length})
+            Multi-Source Edition Matches — Verify Edition Carefully ({externalResults.length})
           </p>
           <div className="grid gap-2 md:grid-cols-2">
             {externalResults.map((item, idx) => (
@@ -186,10 +404,14 @@ export function BookNotFoundPanel({
                 <div className="flex items-center gap-2.5 min-w-0">
                   <BookOpen className="h-4 w-4 shrink-0 text-[#64748B]" />
                   <div className="min-w-0">
-                    <p className="truncate text-sm font-semibold text-[#0F172A]">{item.title}</p>
+                    <p className="truncate text-sm font-semibold text-[#0F172A]">
+                      {item.title}
+                    </p>
                     <p className="truncate text-xs text-[#64748B]">
-                      {item.authors.join(", ") || "Unknown"} · {item.publisher_name || "—"} (
-                      {item.publisher_year || "—"}) · {item.isbn_13 || "No ISBN"}
+                      {item.authors.join(", ") || "Unknown"} ·{" "}
+                      {item.publisher_name || "—"} ({item.publisher_year || "—"}) ·{" "}
+                      {item.edition ? `${item.edition} · ` : ""}
+                      {item.isbn_13 || "No ISBN"} · [{item.metadata_source}]
                     </p>
                   </div>
                 </div>
@@ -197,9 +419,9 @@ export function BookNotFoundPanel({
                   type="button"
                   size="sm"
                   variant="outline"
-                  onClick={() => onSelectResult(item, !isIsbn)}
+                  onClick={() => onSelectResult(item, true)}
                 >
-                  Select
+                  Select Edition
                 </Button>
               </div>
             ))}

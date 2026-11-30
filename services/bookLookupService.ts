@@ -2,13 +2,24 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import type {
   BookLookupResponse,
   BookRecord,
+  LookupStatus,
   MetadataSource,
   NormalizedBookMetadata,
+  ProviderStatus,
 } from "@/types";
 import { validateBarcode } from "@/services/barcodeValidator";
 import { lookupGoogleBooksByIsbn, searchGoogleBooks } from "@/services/googleBooksService";
 import { lookupOpenLibraryByIsbn, searchOpenLibrary } from "@/services/openLibraryService";
-import { mergeNormalizedMetadata } from "@/lib/metadata/normalize";
+import {
+  lookupInternetArchiveByIsbn,
+  searchInternetArchive,
+} from "@/services/internetArchiveService";
+import {
+  lookupCrossrefByIsbn,
+  lookupLibraryOfCongressByIsbn,
+  searchCrossref,
+} from "@/services/libraryCatalogService";
+import { mergeMultipleMetadata } from "@/lib/metadata/normalize";
 
 interface MemoryCacheItem {
   expiresAt: number;
@@ -39,6 +50,14 @@ function writeMemoryCache(isbn13: string, metadata: NormalizedBookMetadata): voi
   });
 }
 
+export function clearMemoryIsbnCache(isbn13?: string): void {
+  if (isbn13) {
+    memoryIsbnCache.delete(isbn13);
+  } else {
+    memoryIsbnCache.clear();
+  }
+}
+
 function mapBookRecordToNormalized(
   book: BookRecord,
   sourceOverride?: MetadataSource
@@ -66,14 +85,34 @@ function mapBookRecordToNormalized(
   };
 }
 
+function computeMissingFields(meta: NormalizedBookMetadata | null): string[] {
+  if (!meta) return [];
+  const missing: string[] = [];
+  if (!meta.title?.trim()) missing.push("Title");
+  if (!meta.authors || meta.authors.length === 0) missing.push("Authors");
+  if (!meta.publisher_name?.trim()) missing.push("Publisher Name");
+  if (!meta.publisher_year?.trim()) missing.push("Publisher Year");
+  if (!meta.page_count) missing.push("Page");
+  return missing;
+}
+
+function resolveLookupStatusFromProviders(
+  providers: ProviderStatus[],
+  fallback: LookupStatus
+): LookupStatus {
+  if (providers.some((p) => p.status === "quota_exceeded")) return "api_quota_exceeded";
+  if (providers.some((p) => p.status === "auth_error")) return "api_auth_error";
+  if (providers.every((p) => p.status === "network_error")) return "network_error";
+  return fallback;
+}
+
 /**
- * Centralized server-side book lookup service following strict priority:
- * 1. Existing local database records (`books` / `barcode_mappings`)
- * 2. Cached ISBN metadata (`isbn_cache`)
- * 3. Imported library records (in `books` with `metadata_source = 'excel_import'`)
- * 4. Google Books API
- * 5. Open Library API
- * 6. Manual entry fallback (`found: false`)
+ * Centralized multi-source book lookup service:
+ * 1. Permanent learning DB (`barcode_mappings` -> `books`) — checked even for invalid-checksum or non-ISBN barcodes!
+ * 2. Verified local catalogue (`books` by `isbn_13` / `isbn_10`)
+ * 3. Cached ISBN metadata (`isbn_cache` + memory cache)
+ * 4. Concurrent external sources: Google Books, Open Library (data + edition + author + work), Internet Archive, Library of Congress, Crossref
+ * 5. Detailed failure classification (never lumps checksum/auth/quota/network failures into generic Book Not Found)
  */
 export async function lookupBookByBarcode(
   rawBarcode: string,
@@ -85,71 +124,124 @@ export async function lookupBookByBarcode(
 ): Promise<BookLookupResponse> {
   const validation = validateBarcode(rawBarcode, options.hintedFormat);
   const warnings: string[] = [];
+  const supabase = options.supabase ?? null;
+  const trimmedRaw = rawBarcode.trim();
+
+  // Always check Permanent Learning Database (`barcode_mappings`) FIRST for any raw barcode
+  // (covers non-ISBN library labels AND misprinted/invalid-checksum barcodes already verified by staff!)
+  if (supabase && trimmedRaw) {
+    const candidateKeys = Array.from(
+      new Set([trimmedRaw, validation.normalizedBarcode].filter(Boolean))
+    );
+    const { data: mapping } = await supabase
+      .from("barcode_mappings")
+      .select("book_id, book:books(*)")
+      .in("raw_barcode", candidateKeys)
+      .limit(1)
+      .maybeSingle();
+
+    const mappedBook = (mapping as unknown as { book?: BookRecord | null } | null)?.book;
+    if (mappedBook) {
+      const { count } = await supabase
+        .from("book_copies")
+        .select("id", { count: "exact", head: true })
+        .eq("book_id", mappedBook.id);
+
+      const meta = mapBookRecordToNormalized(mappedBook, "local_db");
+      const missingFields = computeMissingFields(meta);
+      return {
+        found: true,
+        lookupStatus: missingFields.length >= 3 ? "incomplete_metadata" : "found",
+        barcode: trimmedRaw,
+        rawBarcode: trimmedRaw,
+        detectedFormat: validation.format,
+        isIsbn: validation.isIsbn,
+        checksumValid: validation.isValid,
+        isbn13: mappedBook.isbn_13,
+        isbn10: mappedBook.isbn_10,
+        source: "local_db",
+        matchedBookId: mappedBook.id,
+        existingCopiesCount: count ?? 0,
+        metadata: meta,
+        providerStatuses: [
+          {
+            provider: "local_db",
+            label: "Learning Database (Verified Mapping)",
+            status: "found",
+          },
+        ],
+        missingFields,
+        warnings,
+      };
+    }
+  }
+
+  // Handle Invalid ISBN Checksum explicitly without silently changing digits
+  if (validation.checksumFailed) {
+    return {
+      found: false,
+      lookupStatus: "invalid_checksum",
+      barcode: trimmedRaw,
+      rawBarcode: trimmedRaw,
+      detectedFormat: validation.format,
+      isIsbn: false,
+      checksumValid: false,
+      isbn13: null,
+      isbn10: null,
+      source: "none",
+      matchedBookId: null,
+      existingCopiesCount: 0,
+      metadata: null,
+      providerStatuses: [],
+      missingFields: [],
+      warnings: validation.reason ? [validation.reason] : [],
+      error:
+        validation.reason ??
+        "Invalid ISBN checksum. Original barcode preserved — use Book Photo Scan or alternative search.",
+    };
+  }
 
   if (!validation.isValid) {
     return {
       found: false,
-      barcode: rawBarcode.trim(),
+      lookupStatus: "invalid_checksum",
+      barcode: trimmedRaw,
+      rawBarcode: trimmedRaw,
       detectedFormat: validation.format,
       isIsbn: false,
+      checksumValid: false,
       isbn13: null,
       isbn10: null,
       source: "none",
       matchedBookId: null,
       existingCopiesCount: 0,
       metadata: null,
+      providerStatuses: [],
+      missingFields: [],
       warnings: validation.reason ? [validation.reason] : [],
-      error: validation.reason ?? "Invalid barcode",
+      error: validation.reason ?? "Unrecognized barcode format.",
     };
   }
 
-  const supabase = options.supabase ?? null;
-
-  // Non-ISBN barcode: search barcode_mappings in local DB only
+  // Valid non-ISBN barcode (EAN-13 non-978/979, UPC-A, EAN-8, Code 128, Code 39, QR)
   if (!validation.isIsbn || !validation.isbn13) {
     if (validation.reason) warnings.push(validation.reason);
-
-    if (supabase) {
-      const { data: mapping } = await supabase
-        .from("barcode_mappings")
-        .select("book_id, book:books(*)")
-        .eq("raw_barcode", validation.normalizedBarcode)
-        .maybeSingle();
-
-      const mappedBook = (mapping as unknown as { book?: BookRecord | null } | null)?.book;
-      if (mappedBook) {
-        const { count } = await supabase
-          .from("book_copies")
-          .select("id", { count: "exact", head: true })
-          .eq("book_id", mappedBook.id);
-
-        return {
-          found: true,
-          barcode: validation.normalizedBarcode,
-          detectedFormat: validation.format,
-          isIsbn: false,
-          isbn13: mappedBook.isbn_13,
-          isbn10: mappedBook.isbn_10,
-          source: "local_db",
-          matchedBookId: mappedBook.id,
-          existingCopiesCount: count ?? 0,
-          metadata: mapBookRecordToNormalized(mappedBook, "local_db"),
-          warnings,
-        };
-      }
-    }
-
     return {
       found: false,
+      lookupStatus: "non_isbn_unmapped",
       barcode: validation.normalizedBarcode,
+      rawBarcode: trimmedRaw,
       detectedFormat: validation.format,
       isIsbn: false,
+      checksumValid: true,
       isbn13: null,
       isbn10: null,
       source: "none",
       matchedBookId: null,
       existingCopiesCount: 0,
       metadata: null,
+      providerStatuses: [],
+      missingFields: [],
       warnings,
     };
   }
@@ -173,18 +265,34 @@ export async function lookupBookByBarcode(
 
       const resolvedSource: MetadataSource =
         typedBook.metadata_source === "excel_import" ? "excel_import" : "local_db";
+      const meta = mapBookRecordToNormalized(typedBook, resolvedSource);
+      const missingFields = computeMissingFields(meta);
 
       return {
         found: true,
+        lookupStatus: missingFields.length >= 3 ? "incomplete_metadata" : "found",
         barcode: validation.rawBarcode,
+        rawBarcode: trimmedRaw,
         detectedFormat: validation.format,
         isIsbn: true,
+        checksumValid: true,
         isbn13,
         isbn10,
         source: resolvedSource,
         matchedBookId: typedBook.id,
         existingCopiesCount: count ?? 0,
-        metadata: mapBookRecordToNormalized(typedBook, resolvedSource),
+        metadata: meta,
+        providerStatuses: [
+          {
+            provider: resolvedSource,
+            label:
+              resolvedSource === "excel_import"
+                ? "Imported Library Catalogue"
+                : "Verified Local Catalogue",
+            status: "found",
+          },
+        ],
+        missingFields,
         warnings,
       };
     }
@@ -198,21 +306,29 @@ export async function lookupBookByBarcode(
       .maybeSingle();
 
     if (cachedRow?.normalized_metadata) {
-      const cachedMeta = cachedRow.normalized_metadata as NormalizedBookMetadata;
+      const cachedMeta: NormalizedBookMetadata = {
+        ...(cachedRow.normalized_metadata as NormalizedBookMetadata),
+        metadata_source: "isbn_cache",
+      };
+      const missingFields = computeMissingFields(cachedMeta);
       return {
         found: true,
+        lookupStatus: missingFields.length >= 3 ? "incomplete_metadata" : "found",
         barcode: validation.rawBarcode,
+        rawBarcode: trimmedRaw,
         detectedFormat: validation.format,
         isIsbn: true,
+        checksumValid: true,
         isbn13,
         isbn10,
         source: "isbn_cache",
         matchedBookId: null,
         existingCopiesCount: 0,
-        metadata: {
-          ...cachedMeta,
-          metadata_source: "isbn_cache",
-        },
+        metadata: cachedMeta,
+        providerStatuses: [
+          { provider: "isbn_cache", label: "ISBN Metadata Cache", status: "found" },
+        ],
+        missingFields,
         warnings,
       };
     }
@@ -220,20 +336,26 @@ export async function lookupBookByBarcode(
 
   const memCached = readMemoryCache(isbn13);
   if (memCached) {
+    const cachedMeta = { ...memCached, metadata_source: "isbn_cache" as const };
+    const missingFields = computeMissingFields(cachedMeta);
     return {
       found: true,
+      lookupStatus: missingFields.length >= 3 ? "incomplete_metadata" : "found",
       barcode: validation.rawBarcode,
+      rawBarcode: trimmedRaw,
       detectedFormat: validation.format,
       isIsbn: true,
+      checksumValid: true,
       isbn13,
       isbn10,
       source: "isbn_cache",
       matchedBookId: null,
       existingCopiesCount: 0,
-      metadata: {
-        ...memCached,
-        metadata_source: "isbn_cache",
-      },
+      metadata: cachedMeta,
+      providerStatuses: [
+        { provider: "isbn_cache", label: "ISBN Metadata Cache", status: "found" },
+      ],
+      missingFields,
       warnings,
     };
   }
@@ -241,69 +363,114 @@ export async function lookupBookByBarcode(
   if (options.skipExternal) {
     return {
       found: false,
+      lookupStatus: "not_found",
       barcode: validation.rawBarcode,
+      rawBarcode: trimmedRaw,
       detectedFormat: validation.format,
       isIsbn: true,
+      checksumValid: true,
       isbn13,
       isbn10,
       source: "none",
       matchedBookId: null,
       existingCopiesCount: 0,
       metadata: null,
+      providerStatuses: [],
+      missingFields: [],
       warnings,
     };
   }
 
-  // Step 4 & 5: Google Books API + Open Library API (concurrent edition-verified lookup)
-  const [googleResult, openLibResult] = await Promise.all([
-    lookupGoogleBooksByIsbn(isbn13, isbn10),
-    lookupOpenLibraryByIsbn(isbn13, isbn10),
-  ]);
+  // Step 4: Concurrent multi-source external retrieval
+  const [googleResult, openLibResult, archiveResult, locResult, crossrefResult] =
+    await Promise.all([
+      lookupGoogleBooksByIsbn(isbn13, isbn10),
+      lookupOpenLibraryByIsbn(isbn13, isbn10),
+      lookupInternetArchiveByIsbn(isbn13, isbn10),
+      lookupLibraryOfCongressByIsbn(isbn13, isbn10),
+      lookupCrossrefByIsbn(isbn13, isbn10),
+    ]);
 
-  if (googleResult.error) warnings.push(googleResult.error);
-  if (openLibResult.error) warnings.push(openLibResult.error);
+  const providerStatuses: ProviderStatus[] = [
+    {
+      provider: "google_books",
+      label: "Google Books",
+      status: googleResult.status,
+      message: googleResult.error,
+    },
+    {
+      provider: "open_library",
+      label: "Open Library",
+      status: openLibResult.status,
+      message: openLibResult.error,
+    },
+    {
+      provider: "internet_archive",
+      label: "Internet Archive",
+      status: archiveResult.status,
+      message: archiveResult.error,
+    },
+    {
+      provider: "library_of_congress",
+      label: "Library of Congress",
+      status: locResult.status,
+      message: locResult.error,
+    },
+    {
+      provider: "crossref",
+      label: "Crossref Publishers",
+      status: crossrefResult.status,
+      message: crossrefResult.error,
+    },
+  ];
 
-  const googleMeta = googleResult.found ? googleResult.metadata : null;
-  const openLibMeta = openLibResult.found ? openLibResult.metadata : null;
-
-  let finalMeta: NormalizedBookMetadata | null = null;
-  let finalSource: MetadataSource | "none" = "none";
-
-  if (googleMeta && openLibMeta) {
-    finalMeta = mergeNormalizedMetadata(googleMeta, openLibMeta);
-    finalSource = "merged";
-  } else if (googleMeta) {
-    finalMeta = googleMeta;
-    finalSource = "google_books";
-  } else if (openLibMeta) {
-    finalMeta = openLibMeta;
-    finalSource = "open_library";
+  for (const p of providerStatuses) {
+    if (p.message) warnings.push(p.message);
   }
 
-  if (!finalMeta || finalSource === "none") {
+  const hits = [
+    googleResult.found ? googleResult.metadata : null,
+    openLibResult.found ? openLibResult.metadata : null,
+    locResult.found ? locResult.metadata : null,
+    crossrefResult.found ? crossrefResult.metadata : null,
+    archiveResult.found ? archiveResult.metadata : null,
+  ].filter((x): x is NormalizedBookMetadata => x !== null);
+
+  if (hits.length === 0) {
+    const failureStatus = resolveLookupStatusFromProviders(providerStatuses, "not_found");
     return {
       found: false,
+      lookupStatus: failureStatus,
       barcode: validation.rawBarcode,
+      rawBarcode: trimmedRaw,
       detectedFormat: validation.format,
       isIsbn: true,
+      checksumValid: true,
       isbn13,
       isbn10,
       source: "none",
       matchedBookId: null,
       existingCopiesCount: 0,
       metadata: null,
+      providerStatuses,
+      missingFields: [],
       warnings,
     };
   }
 
-  writeMemoryCache(isbn13, finalMeta);
+  const mergedMeta = mergeMultipleMetadata(hits)!;
+  const finalSource: MetadataSource =
+    hits.length > 1 ? "merged" : hits[0].metadata_source;
+  const missingFields = computeMissingFields(mergedMeta);
+
+  writeMemoryCache(isbn13, mergedMeta);
 
   if (supabase) {
     await supabase.from("isbn_cache").upsert(
       {
         isbn_13: isbn13,
         isbn_10: isbn10,
-        normalized_metadata: finalMeta,
+        normalized_metadata: mergedMeta,
         raw_google_books: googleResult.rawPayload ?? null,
         raw_open_library: openLibResult.rawPayload ?? null,
         source: finalSource,
@@ -316,27 +483,33 @@ export async function lookupBookByBarcode(
 
   return {
     found: true,
+    lookupStatus: missingFields.length >= 3 ? "incomplete_metadata" : "found",
     barcode: validation.rawBarcode,
+    rawBarcode: trimmedRaw,
     detectedFormat: validation.format,
     isIsbn: true,
+    checksumValid: true,
     isbn13,
     isbn10,
     source: finalSource,
     matchedBookId: null,
     existingCopiesCount: 0,
-    metadata: finalMeta,
+    metadata: mergedMeta,
+    providerStatuses,
+    missingFields,
     warnings,
   };
 }
 
 /**
- * Searches local catalogue, Google Books, and Open Library by Title or Author
- * when an ISBN is unavailable or not found.
+ * Searches local catalogue, Google Books, Open Library, Internet Archive, and Crossref
+ * by Title, Author, Publisher, ISBN, Edition, or combined query.
  */
 export async function searchBooksByText(
   query: string,
-  searchType: "title" | "author" | "general" = "general",
-  supabase?: SupabaseClient | null
+  searchType: "title" | "author" | "publisher" | "isbn" | "edition" | "general" = "general",
+  supabase?: SupabaseClient | null,
+  filters?: { edition?: string; publisher?: string }
 ): Promise<{
   localResults: Array<NormalizedBookMetadata & { bookId: string }>;
   externalResults: NormalizedBookMetadata[];
@@ -351,13 +524,22 @@ export async function searchBooksByText(
   const localResults: Array<NormalizedBookMetadata & { bookId: string }> = [];
 
   if (supabase) {
-    let dbQuery = supabase.from("books").select("*").limit(10);
+    let dbQuery = supabase.from("books").select("*").limit(12);
     if (searchType === "title") {
       dbQuery = dbQuery.ilike("title", `%${trimmed}%`);
     } else if (searchType === "author") {
       dbQuery = dbQuery.contains("authors", [trimmed]);
+    } else if (searchType === "publisher") {
+      dbQuery = dbQuery.ilike("publisher_name", `%${trimmed}%`);
+    } else if (searchType === "isbn") {
+      const clean = trimmed.replace(/[^0-9Xx]/g, "");
+      dbQuery = dbQuery.or(`isbn_13.ilike.%${clean}%,isbn_10.ilike.%${clean}%`);
+    } else if (searchType === "edition") {
+      dbQuery = dbQuery.ilike("edition", `%${trimmed}%`);
     } else {
-      dbQuery = dbQuery.or(`title.ilike.%${trimmed}%,publisher_name.ilike.%${trimmed}%`);
+      dbQuery = dbQuery.or(
+        `title.ilike.%${trimmed}%,publisher_name.ilike.%${trimmed}%,edition.ilike.%${trimmed}%`
+      );
     }
 
     const { data } = await dbQuery;
@@ -369,20 +551,38 @@ export async function searchBooksByText(
     }
   }
 
-  const [googleSearch, openLibSearch] = await Promise.all([
-    searchGoogleBooks(trimmed, searchType),
-    searchOpenLibrary(trimmed, searchType),
+  const combinedExternalQuery = [
+    trimmed,
+    filters?.publisher ? filters.publisher.trim() : "",
+    filters?.edition ? filters.edition.trim() : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  const [googleSearch, openLibSearch, archiveSearch, crossrefSearch] = await Promise.all([
+    searchGoogleBooks(combinedExternalQuery, searchType),
+    searchOpenLibrary(combinedExternalQuery, searchType),
+    searchInternetArchive(combinedExternalQuery, searchType),
+    searchCrossref(combinedExternalQuery, searchType),
   ]);
 
   if (googleSearch.error) warnings.push(googleSearch.error);
   if (openLibSearch.error) warnings.push(openLibSearch.error);
+  if (archiveSearch.error) warnings.push(archiveSearch.error);
+  if (crossrefSearch.error) warnings.push(crossrefSearch.error);
 
   const seenKeys = new Set<string>();
   const externalResults: NormalizedBookMetadata[] = [];
 
-  for (const item of [...googleSearch.results, ...openLibSearch.results]) {
+  for (const item of [
+    ...googleSearch.results,
+    ...openLibSearch.results,
+    ...crossrefSearch.results,
+    ...archiveSearch.results,
+  ]) {
     const dedupeKey =
-      item.isbn_13 ?? `${item.title.toLowerCase()}::${item.authors[0]?.toLowerCase() ?? ""}`;
+      item.isbn_13 ??
+      `${item.title.toLowerCase()}::${item.authors[0]?.toLowerCase() ?? ""}::${item.publisher_year ?? ""}`;
     if (!seenKeys.has(dedupeKey)) {
       seenKeys.add(dedupeKey);
       externalResults.push(item);

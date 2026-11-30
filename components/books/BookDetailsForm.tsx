@@ -64,27 +64,77 @@ const EXCEL_FIELD_DEFINITIONS: FieldMeta[] = [
   { key: "state", colNum: 24, excelLabel: "STATE", type: "select" },
 ];
 
-function StatusPill({ status }: { status: FieldStatus }) {
+function StatusPill({
+  status,
+  sourceLabel,
+}: {
+  status: FieldStatus;
+  sourceLabel?: string;
+}) {
+  if (status === "low_confidence") {
+    return (
+      <Badge variant="warning" className="text-[10px] px-1.5 py-0">
+        Low OCR Conf.{sourceLabel ? ` · ${sourceLabel}` : ""}
+      </Badge>
+    );
+  }
   if (status === "verified") {
-    return <Badge variant="success" className="text-[10px] px-1.5 py-0">Verified</Badge>;
+    return (
+      <Badge variant="success" className="text-[10px] px-1.5 py-0">
+        Verified{sourceLabel ? ` · ${sourceLabel}` : ""}
+      </Badge>
+    );
   }
   if (status === "auto_filled") {
-    return <Badge variant="info" className="text-[10px] px-1.5 py-0">Auto-filled</Badge>;
+    return (
+      <Badge variant="info" className="text-[10px] px-1.5 py-0">
+        {sourceLabel || "Auto-filled"}
+      </Badge>
+    );
   }
   if (status === "conflicting") {
-    return <Badge variant="warning" className="text-[10px] px-1.5 py-0">Conflicting</Badge>;
+    return (
+      <Badge variant="warning" className="text-[10px] px-1.5 py-0">
+        Conflicting
+      </Badge>
+    );
   }
   if (status === "missing") {
-    return <Badge variant="warning" className="text-[10px] px-1.5 py-0">Missing</Badge>;
+    return (
+      <Badge variant="warning" className="text-[10px] px-1.5 py-0">
+        Missing
+      </Badge>
+    );
   }
-  return <Badge variant="secondary" className="text-[10px] px-1.5 py-0">Manual</Badge>;
+  return (
+    <Badge variant="secondary" className="text-[10px] px-1.5 py-0">
+      Manual
+    </Badge>
+  );
 }
+
+const COMPACT_SOURCE_NAMES: Record<string, string> = {
+  local_db: "Local DB",
+  isbn_cache: "Cache",
+  excel_import: "Import",
+  google_books: "Google",
+  open_library: "OpenLib",
+  internet_archive: "Archive.org",
+  library_of_congress: "LoC",
+  crossref: "Crossref",
+  ocr: "OCR",
+  gemini_vision: "Vision",
+  ocr_merged: "OCR+Vision",
+  merged: "Merged",
+  manual: "Manual",
+};
 
 export function BookDetailsForm({
   entry,
   onChange,
   fieldSources,
   conflicts = [],
+  lowConfidenceFields = [],
   extraAuthors = [],
   settings,
   verificationStatus,
@@ -103,6 +153,7 @@ export function BookDetailsForm({
   onChange: (field: keyof ExcelBookEntry, value: string) => void;
   fieldSources: Record<string, MetadataSource | "manual">;
   conflicts?: MetadataConflict[];
+  lowConfidenceFields?: string[];
   extraAuthors?: string[];
   settings: LibrarySettings;
   verificationStatus: VerificationStatus;
@@ -158,6 +209,12 @@ export function BookDetailsForm({
     }
     if (manuallyEdited.has(meta.key)) {
       return "manual";
+    }
+    if (
+      meta.sourceKey &&
+      lowConfidenceFields.includes(meta.sourceKey)
+    ) {
+      return "low_confidence";
     }
     if (verificationStatus === "verified") {
       return "verified";
@@ -238,6 +295,8 @@ export function BookDetailsForm({
           {EXCEL_FIELD_DEFINITIONS.map((meta) => {
             const status = getFieldStatus(meta);
             const conflict = meta.conflictKey ? conflictByKey.get(meta.conflictKey) : undefined;
+            const rawSource = meta.sourceKey ? fieldSources[meta.sourceKey] : undefined;
+            const sourceLabel = rawSource ? COMPACT_SOURCE_NAMES[rawSource] ?? rawSource : undefined;
             const errorMsg = formErrors[meta.key];
             const val = entry[meta.key] ?? "";
 
@@ -252,7 +311,7 @@ export function BookDetailsForm({
                   "rounded-xl border p-3 transition-colors",
                   errorMsg
                     ? "border-red-300 bg-red-50/40"
-                    : status === "conflicting"
+                    : status === "conflicting" || status === "low_confidence"
                       ? "border-amber-300 bg-amber-50/40"
                       : status === "missing" && meta.required
                         ? "border-amber-200 bg-amber-50/20"
@@ -271,7 +330,7 @@ export function BookDetailsForm({
                     {meta.excelLabel}
                     {meta.required && <span className="ml-0.5 text-[#DC2626]">*</span>}
                   </label>
-                  <StatusPill status={status} />
+                  <StatusPill status={status} sourceLabel={sourceLabel} />
                 </div>
 
                 {meta.key === "department" ? (

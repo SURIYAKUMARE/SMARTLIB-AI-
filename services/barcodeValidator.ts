@@ -3,6 +3,7 @@ import { cleanIsbnInput, normalizeIsbn } from "@/services/isbnNormalizer";
 
 export interface BarcodeValidationResult {
   isValid: boolean;
+  checksumFailed?: boolean;
   rawBarcode: string;
   normalizedBarcode: string;
   format: BarcodeFormat;
@@ -124,14 +125,17 @@ export function validateBarcode(
     }
     return {
       isValid: false,
+      checksumFailed: true,
       rawBarcode: rawTrimmed,
-      normalizedBarcode: isbnCandidate,
+      normalizedBarcode: rawTrimmed,
       format: "ISBN-13",
       isIsbn: false,
       isbn13: null,
       isbn10: null,
       containsUrl: false,
-      reason: isbnResult.error ?? "Invalid ISBN-13 checksum.",
+      reason:
+        isbnResult.error ??
+        "Invalid ISBN-13 checksum. Original barcode preserved — verify digits or link manually.",
     };
   }
 
@@ -152,14 +156,17 @@ export function validateBarcode(
     }
     return {
       isValid: false,
+      checksumFailed: true,
       rawBarcode: rawTrimmed,
-      normalizedBarcode: isbnCandidate,
+      normalizedBarcode: rawTrimmed,
       format: "ISBN-10",
       isIsbn: false,
       isbn13: null,
       isbn10: null,
       containsUrl: false,
-      reason: isbnResult.error ?? "Invalid ISBN-10 checksum.",
+      reason:
+        isbnResult.error ??
+        "Invalid ISBN-10 checksum. Original barcode preserved — verify digits or link manually.",
     };
   }
 

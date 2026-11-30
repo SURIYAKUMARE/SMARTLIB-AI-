@@ -77,6 +77,12 @@ export const saveBookPayloadSchema = z.object({
       "excel_import",
       "google_books",
       "open_library",
+      "internet_archive",
+      "library_of_congress",
+      "crossref",
+      "ocr",
+      "gemini_vision",
+      "ocr_merged",
       "merged",
       "manual",
     ])

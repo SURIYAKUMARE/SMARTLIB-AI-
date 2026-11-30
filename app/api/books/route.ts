@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { clearMemoryIsbnCache } from "@/services/bookLookupService";
 import { getAuthenticatedContext } from "@/lib/auth/session";
 import { saveBookPayloadSchema } from "@/lib/validation/bookSchema";
 import { normalizeIsbn } from "@/services/isbnNormalizer";
@@ -212,7 +213,10 @@ export async function POST(request: Request) {
       keyword: entry.keyword.trim() || null,
     },
     p_verification_status: parsed.data.verificationStatus,
-    p_link_barcode_mapping: parsed.data.linkBarcodeMapping,
+    p_link_barcode_mapping: Boolean(
+      parsed.data.linkBarcodeMapping ||
+        (parsed.data.verificationStatus === "verified" && parsed.data.rawScannedBarcode?.trim())
+    ),
     p_overwrite_existing: parsed.data.overwriteExisting,
   });
 
@@ -226,10 +230,30 @@ export async function POST(request: Request) {
         { status: 409 }
       );
     }
+    if (error.message.includes("books_metadata_source_check")) {
+      return NextResponse.json(
+        {
+          error:
+            "Please apply supabase/migrations/003_advanced_identification.sql in your Supabase SQL Editor to store OCR and expanded metadata sources.",
+          code: "MIGRATION_REQUIRED",
+        },
+        { status: 500 }
+      );
+    }
     return NextResponse.json(
       { error: `Failed to save book record: ${error.message}` },
       { status: 500 }
     );
+  }
+
+  // Invalidate any stale ISBN cache row once a librarian verifies and saves a book record
+  // so subsequent scans retrieve the authoritative verified record from books/barcode_mappings.
+  if (parsed.data.verificationStatus === "verified") {
+    const cleanIsbn13 = entry.isbn13.replace(/[^0-9]/g, "");
+    if (/^(978|979)\d{10}$/.test(cleanIsbn13)) {
+      clearMemoryIsbnCache(cleanIsbn13);
+      await auth.ctx.supabase.from("isbn_cache").delete().eq("isbn_13", cleanIsbn13);
+    }
   }
 
   return NextResponse.json({ success: true, result: data }, { status: 201 });

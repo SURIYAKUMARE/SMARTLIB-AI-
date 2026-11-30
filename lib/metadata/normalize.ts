@@ -103,16 +103,27 @@ export function mergeNormalizedMetadata(
 
     if (pClean && sClean) {
       if (comparableString(pClean) !== comparableString(sClean)) {
-        conflicts.push({
-          field: fieldKey,
-          label,
-          values: [
-            { source: pSrc, value: pClean },
-            { source: sSrc, value: sClean },
-          ],
-        });
+        const existingConflict = conflicts.find((c) => c.field === fieldKey);
+        if (existingConflict) {
+          if (
+            !existingConflict.values.some(
+              (v) => comparableString(v.value) === comparableString(sClean)
+            )
+          ) {
+            existingConflict.values.push({ source: sSrc, value: sClean });
+          }
+        } else {
+          conflicts.push({
+            field: fieldKey,
+            label,
+            values: [
+              { source: pSrc, value: pClean },
+              { source: sSrc, value: sClean },
+            ],
+          });
+        }
       }
-      fieldSources[fieldKey] = pSrc;
+      fieldSources[fieldKey] = p.field_sources[fieldKey] ?? pSrc;
       return pClean;
     }
     if (pClean) {
@@ -230,6 +241,11 @@ export function mergeNormalizedMetadata(
     fieldSources.cover_url = p.cover_url ? p.metadata_source : s.metadata_source;
   }
 
+  const mergedLowConf = normalizeTextList([
+    ...(p.lowConfidenceFields ?? []),
+    ...(s.lowConfidenceFields ?? []),
+  ]);
+
   return {
     isbn_13: p.isbn_13 ?? s.isbn_13,
     isbn_10: p.isbn_10 ?? s.isbn_10,
@@ -249,6 +265,55 @@ export function mergeNormalizedMetadata(
     cover_url: coverUrl,
     metadata_source: "merged",
     field_sources: fieldSources,
-    conflicts,
+    conflicts: [...(p.conflicts ?? []), ...conflicts],
+    lowConfidenceFields: mergedLowConf.length > 0 ? mergedLowConf : undefined,
+  };
+}
+
+/**
+ * Merges 1..N edition-verified metadata records in priority order while preserving
+ * per-field provenance and flagging any conflicting values.
+ */
+export function mergeMultipleMetadata(
+  candidates: Array<NormalizedBookMetadata | null | undefined>
+): NormalizedBookMetadata | null {
+  const valid = candidates.filter((c): c is NormalizedBookMetadata => Boolean(c));
+  if (valid.length === 0) return null;
+  if (valid.length === 1) return valid[0];
+
+  let acc = valid[0];
+  for (let i = 1; i < valid.length; i++) {
+    acc = mergeNormalizedMetadata(acc, valid[i])!;
+  }
+
+  // Deduplicate conflicts per field
+  const dedupedConflicts: MetadataConflict[] = [];
+  const seenFields = new Map<string, MetadataConflict>();
+  for (const conflict of acc.conflicts) {
+    const existing = seenFields.get(conflict.field);
+    if (!existing) {
+      const cloned: MetadataConflict = {
+        field: conflict.field,
+        label: conflict.label,
+        values: [...conflict.values],
+      };
+      seenFields.set(conflict.field, cloned);
+      dedupedConflicts.push(cloned);
+    } else {
+      for (const item of conflict.values) {
+        if (
+          !existing.values.some(
+            (v) => comparableString(v.value) === comparableString(item.value)
+          )
+        ) {
+          existing.values.push(item);
+        }
+      }
+    }
+  }
+
+  return {
+    ...acc,
+    conflicts: dedupedConflicts,
   };
 }

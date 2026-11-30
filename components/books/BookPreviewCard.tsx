@@ -6,12 +6,18 @@ import { Badge } from "@/components/ui/badge";
 import type { ExcelBookEntry, MetadataSource, VerificationStatus } from "@/types";
 
 const SOURCE_LABELS: Record<MetadataSource | "none", string> = {
-  local_db: "Local Catalogue",
+  local_db: "Local Learning DB",
   isbn_cache: "ISBN Cache",
   excel_import: "Imported Catalogue",
   google_books: "Google Books API",
   open_library: "Open Library API",
-  merged: "Google Books + Open Library",
+  internet_archive: "Internet Archive",
+  library_of_congress: "Library of Congress",
+  crossref: "Crossref Publishers",
+  ocr: "OCR Photo Scan",
+  gemini_vision: "Gemini Vision OCR",
+  ocr_merged: "OCR + Vision Merged",
+  merged: "Multi-Source Merged",
   manual: "Manual Entry",
   none: "Not Found",
 };

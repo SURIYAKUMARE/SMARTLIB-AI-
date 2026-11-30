@@ -13,6 +13,7 @@ export interface GoogleBooksFetchResult {
   rawPayload?: unknown;
   error?: string;
   rateLimited?: boolean;
+  status: "found" | "not_found" | "auth_error" | "quota_exceeded" | "network_error";
 }
 
 interface GoogleVolumeItem {
@@ -141,9 +142,86 @@ function mapGoogleVolumeToMetadata(
   };
 }
 
+async function queryGoogleVolumes(
+  queryIsbn: string,
+  isbn13: string,
+  isbn10: string | null,
+  apiKey?: string
+): Promise<GoogleBooksFetchResult> {
+  const url = new URL("https://www.googleapis.com/books/v1/volumes");
+  url.searchParams.set("q", `isbn:${queryIsbn}`);
+  url.searchParams.set("maxResults", "5");
+  if (apiKey) {
+    url.searchParams.set("key", apiKey);
+  }
+
+  try {
+    const response = await fetchWithRetry(url.toString());
+    if (response.status === 429) {
+      return {
+        found: false,
+        metadata: null,
+        rateLimited: true,
+        status: "quota_exceeded",
+        error: "Google Books API quota/rate limit exceeded.",
+      };
+    }
+    if (response.status === 400 || response.status === 401 || response.status === 403) {
+      return {
+        found: false,
+        metadata: null,
+        status: "auth_error",
+        error: `Google Books API key rejected (HTTP ${response.status}). Check GOOGLE_BOOKS_API_KEY configuration.`,
+      };
+    }
+    if (!response.ok) {
+      return {
+        found: false,
+        metadata: null,
+        status: "network_error",
+        error: `Google Books API returned HTTP ${response.status}`,
+      };
+    }
+
+    const data = (await response.json()) as { items?: GoogleVolumeItem[] };
+    const items = data.items ?? [];
+    if (items.length === 0) {
+      return { found: false, metadata: null, status: "not_found" };
+    }
+
+    // Strict ISBN verification: only accept a volume whose industryIdentifiers match queried ISBN
+    const exactMatch = items.find((item) => {
+      const ids = (item.volumeInfo?.industryIdentifiers ?? []).map((x) => x.identifier);
+      return matchesQueriedIsbn(isbn13, isbn10, ids);
+    });
+
+    if (!exactMatch) {
+      return { found: false, metadata: null, status: "not_found" };
+    }
+
+    const mapped = mapGoogleVolumeToMetadata(exactMatch, isbn13, isbn10);
+    if (mapped) {
+      return {
+        found: true,
+        metadata: mapped,
+        rawPayload: exactMatch,
+        status: "found",
+      };
+    }
+    return { found: false, metadata: null, status: "not_found" };
+  } catch (err) {
+    return {
+      found: false,
+      metadata: null,
+      status: "network_error",
+      error: err instanceof Error ? err.message : "Network error calling Google Books API",
+    };
+  }
+}
+
 /**
  * Fetches verified edition metadata from Google Books API by ISBN-13 / ISBN-10.
- * Server-side only; optionally attaches GOOGLE_BOOKS_API_KEY if present.
+ * Distinguishes auth errors, quota limits, network errors, and not-found results.
  */
 export async function lookupGoogleBooksByIsbn(
   isbn13: string,
@@ -151,78 +229,45 @@ export async function lookupGoogleBooksByIsbn(
 ): Promise<GoogleBooksFetchResult> {
   const apiKey = process.env.GOOGLE_BOOKS_API_KEY?.trim();
   const queries = isbn10 ? [isbn13, isbn10] : [isbn13];
+  let lastWarning: GoogleBooksFetchResult | null = null;
 
   for (const queryIsbn of queries) {
-    const url = new URL("https://www.googleapis.com/books/v1/volumes");
-    url.searchParams.set("q", `isbn:${queryIsbn}`);
-    url.searchParams.set("maxResults", "5");
-    if (apiKey) {
-      url.searchParams.set("key", apiKey);
+    const res = await queryGoogleVolumes(queryIsbn, isbn13, isbn10, apiKey);
+    if (res.found) return res;
+
+    // If configured key failed auth (e.g. HTTP 400/403), surface warning AND retry keyless once
+    if (res.status === "auth_error" && apiKey) {
+      lastWarning = res;
+      const keyless = await queryGoogleVolumes(queryIsbn, isbn13, isbn10, undefined);
+      if (keyless.found) {
+        return {
+          ...keyless,
+          error: res.error,
+        };
+      }
+      if (keyless.status === "quota_exceeded") {
+        return {
+          ...keyless,
+          error: `${res.error ?? ""} Keyless fallback also rate-limited.`.trim(),
+        };
+      }
+      continue;
     }
 
-    try {
-      const response = await fetchWithRetry(url.toString());
-      if (response.status === 429) {
-        return {
-          found: false,
-          metadata: null,
-          rateLimited: true,
-          error: "Google Books API quota/rate limit exceeded.",
-        };
-      }
-      if (response.status === 401 || response.status === 403) {
-        return {
-          found: false,
-          metadata: null,
-          error: "Google Books API key authentication failed or quota exceeded.",
-        };
-      }
-      if (!response.ok) {
-        return {
-          found: false,
-          metadata: null,
-          error: `Google Books API returned HTTP ${response.status}`,
-        };
-      }
-
-      const data = (await response.json()) as { items?: GoogleVolumeItem[] };
-      const items = data.items ?? [];
-      if (items.length === 0) continue;
-
-      // Strict ISBN verification: only accept a volume whose industryIdentifiers match queried ISBN
-      const exactMatch = items.find((item) => {
-        const ids = (item.volumeInfo?.industryIdentifiers ?? []).map((x) => x.identifier);
-        return matchesQueriedIsbn(isbn13, isbn10, ids);
-      });
-
-      if (!exactMatch) continue;
-
-      const mapped = mapGoogleVolumeToMetadata(exactMatch, isbn13, isbn10);
-      if (mapped) {
-        return {
-          found: true,
-          metadata: mapped,
-          rawPayload: exactMatch,
-        };
-      }
-    } catch (err) {
-      return {
-        found: false,
-        metadata: null,
-        error: err instanceof Error ? err.message : "Network error calling Google Books API",
-      };
+    if (res.status === "quota_exceeded" || res.status === "network_error" || res.status === "auth_error") {
+      return res;
     }
   }
 
-  return { found: false, metadata: null };
+  return lastWarning ?? { found: false, metadata: null, status: "not_found" };
 }
 
 /**
- * Searches Google Books by title or author when an ISBN barcode is not found.
+ * Searches Google Books by title, author, publisher, ISBN, edition, or general query.
  */
 export async function searchGoogleBooks(
   query: string,
-  searchType: "title" | "author" | "general" = "general"
+  searchType: "title" | "author" | "publisher" | "isbn" | "edition" | "general" = "general"
 ): Promise<{ results: NormalizedBookMetadata[]; error?: string }> {
   const trimmed = query.trim();
   if (!trimmed) return { results: [] };
@@ -232,7 +277,11 @@ export async function searchGoogleBooks(
       ? `intitle:${trimmed}`
       : searchType === "author"
         ? `inauthor:${trimmed}`
-        : trimmed;
+        : searchType === "publisher"
+          ? `inpublisher:${trimmed}`
+          : searchType === "isbn"
+            ? `isbn:${trimmed.replace(/[^0-9Xx]/g, "")}`
+            : trimmed;
 
   const url = new URL("https://www.googleapis.com/books/v1/volumes");
   url.searchParams.set("q", prefix);
@@ -244,7 +293,11 @@ export async function searchGoogleBooks(
   }
 
   try {
-    const response = await fetchWithRetry(url.toString());
+    let response = await fetchWithRetry(url.toString());
+    if ((response.status === 400 || response.status === 401 || response.status === 403) && apiKey) {
+      url.searchParams.delete("key");
+      response = await fetchWithRetry(url.toString());
+    }
     if (!response.ok) {
       return {
         results: [],

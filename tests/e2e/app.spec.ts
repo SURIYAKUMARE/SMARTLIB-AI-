@@ -136,4 +136,78 @@ test.describe("SmartLib AI UI & Responsive Verification", () => {
 
     expect(pageErrors).toEqual([]);
   });
+
+  test("displays structured fallback UI (Retry Search, Search by Title, Scan Book Photos, Upload Book Images, Enter Details Manually) while preserving Accession Number", async ({
+    page,
+  }) => {
+    await page.route("**/api/accession/check*", async (route) => {
+      const url = new URL(route.request().url());
+      const accession = url.searchParams.get("accession") ?? "";
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          valid: true,
+          available: true,
+          accessionNumber: accession,
+          existingCopy: null,
+        }),
+      });
+    });
+
+    await page.route("**/api/books/lookup*", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          found: false,
+          lookupStatus: "invalid_checksum",
+          barcode: "9780134685990",
+          rawBarcode: "9780134685990",
+          detectedFormat: "ISBN-13",
+          isIsbn: true,
+          checksumValid: false,
+          isbn13: null,
+          isbn10: null,
+          source: null,
+          matchedBookId: null,
+          existingCopiesCount: 0,
+          warnings: ["Checksum mismatch detected on printed barcode."],
+          providerStatuses: [],
+          metadata: null,
+        }),
+      });
+    });
+
+    await page.goto("/scan");
+    const accInput = page.getByLabel("Accession Number");
+    await accInput.fill("000999");
+
+    await page.getByRole("button", { name: /Manual Entry/i }).click();
+    await page.getByLabel("Manual ISBN or Barcode").fill("9780134685990");
+    await page.getByRole("button", { name: /Fetch Book Details/i }).click();
+
+    await expect(page.getByText("Invalid ISBN Checksum")).toBeVisible();
+    await expect(page.getByRole("button", { name: /Retry Search/i })).toBeVisible();
+    await expect(page.getByRole("button", { name: /Search by Title/i })).toBeVisible();
+    await expect(page.getByRole("button", { name: /Scan Book Photos/i })).toBeVisible();
+    await expect(page.getByRole("button", { name: /Upload Book Images/i })).toBeVisible();
+    await expect(page.getByRole("button", { name: /Enter Details Manually/i })).toBeVisible();
+
+    // Preserved Accession Number and verbatim raw barcode in 24-field form
+    await expect(page.getByLabel(/#1\s*Accession Number/i)).toHaveValue("000999");
+    await expect(page.getByLabel(/#13\s*ISBN 13/i)).toHaveValue("9780134685990");
+
+    // Opening Book Photo Scanner should render capture workflow without overflow
+    await page.getByRole("button", { name: /Scan Book Photos/i }).click();
+    await expect(
+      page.getByRole("heading", { name: /AI Book Photo Scanner/i })
+    ).toBeVisible();
+    await expect(page.getByRole("button", { name: /Take Photo/i })).toBeVisible();
+
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth
+    );
+    expect(overflow).toBe(false);
+  });
 });

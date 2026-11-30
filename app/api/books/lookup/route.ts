@@ -19,9 +19,14 @@ export async function GET(request: Request) {
   const barcode = searchParams.get("barcode")?.trim();
   const format = searchParams.get("format")?.trim() || null;
   const query = searchParams.get("q")?.trim();
+  const edition = searchParams.get("edition")?.trim() || undefined;
+  const publisher = searchParams.get("publisher")?.trim() || undefined;
   const searchType = (searchParams.get("type")?.trim() || "general") as
     | "title"
     | "author"
+    | "publisher"
+    | "isbn"
+    | "edition"
     | "general";
 
   if (barcode) {
@@ -29,11 +34,16 @@ export async function GET(request: Request) {
       hintedFormat: format,
       supabase: auth.ctx.supabase,
     });
-    return NextResponse.json(result, { status: result.error ? 400 : 200 });
+    return NextResponse.json(result, {
+      status: result.lookupStatus ? 200 : result.error ? 400 : 200,
+    });
   }
 
   if (query) {
-    const searchResult = await searchBooksByText(query, searchType, auth.ctx.supabase);
+    const searchResult = await searchBooksByText(query, searchType, auth.ctx.supabase, {
+      edition,
+      publisher,
+    });
     return NextResponse.json(searchResult);
   }
 

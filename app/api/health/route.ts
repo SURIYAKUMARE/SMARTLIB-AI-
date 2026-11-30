@@ -7,6 +7,7 @@ export async function GET() {
     app: "SmartLib AI",
     supabaseConfigured: isSupabaseConfigured(),
     googleBooksKeyConfigured: Boolean(process.env.GOOGLE_BOOKS_API_KEY?.trim()),
+    geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
     timestamp: new Date().toISOString(),
   });
 }

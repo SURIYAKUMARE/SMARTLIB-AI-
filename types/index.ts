@@ -14,15 +14,45 @@ export type MetadataSource =
   | "excel_import"
   | "google_books"
   | "open_library"
+  | "internet_archive"
+  | "library_of_congress"
+  | "crossref"
+  | "ocr"
+  | "gemini_vision"
+  | "ocr_merged"
   | "merged"
   | "manual";
+
+export type LookupStatus =
+  | "found"
+  | "incomplete_metadata"
+  | "invalid_checksum"
+  | "not_found"
+  | "api_auth_error"
+  | "api_quota_exceeded"
+  | "network_error"
+  | "non_isbn_unmapped";
+
+export interface ProviderStatus {
+  provider: MetadataSource;
+  label: string;
+  status:
+    | "found"
+    | "not_found"
+    | "auth_error"
+    | "quota_exceeded"
+    | "network_error"
+    | "skipped";
+  message?: string;
+}
 
 export type FieldStatus =
   | "auto_filled"
   | "verified"
   | "manual"
   | "missing"
-  | "conflicting";
+  | "conflicting"
+  | "low_confidence";
 
 export type BarcodeFormat =
   | "ISBN-13"
@@ -34,6 +64,55 @@ export type BarcodeFormat =
   | "CODE-39"
   | "QR-CODE"
   | "UNKNOWN";
+
+export type OcrPageType =
+  | "front_cover"
+  | "back_cover"
+  | "title_page"
+  | "copyright_page"
+  | "last_page"
+  | "purchase_invoice";
+
+export type OcrConfidenceLevel = "high" | "medium" | "low";
+
+export interface OcrFieldResult {
+  value: string;
+  confidence: OcrConfidenceLevel;
+  sourcePage: OcrPageType;
+}
+
+export interface OcrExtractionResult {
+  rawTextByPage: Array<{
+    pageType: OcrPageType;
+    text: string;
+    confidence: number;
+    rotationApplied: number;
+  }>;
+  combinedText: string;
+  title?: OcrFieldResult;
+  subtitle?: OcrFieldResult;
+  authors: string[];
+  authorsConfidence?: OcrConfidenceLevel;
+  isbn13?: OcrFieldResult;
+  isbn10?: OcrFieldResult;
+  publisherName?: OcrFieldResult;
+  publisherYear?: OcrFieldResult;
+  publisherPlace?: OcrFieldResult;
+  edition?: OcrFieldResult;
+  volume?: OcrFieldResult;
+  pageCount?: OcrFieldResult;
+  callNumber?: OcrFieldResult;
+  subjectName?: OcrFieldResult;
+  keywords: string[];
+  detectedMrp?: string | null;
+  invoicePrice?: OcrFieldResult;
+  billNumber?: OcrFieldResult;
+  billDate?: OcrFieldResult;
+  lowConfidenceFields: string[];
+  engine: "tesseract" | "gemini_vision" | "tesseract+gemini";
+  suggestedTitleQuery: string;
+  suggestedAuthorQuery: string;
+}
 
 export interface Profile {
   id: string;
@@ -168,19 +247,25 @@ export interface NormalizedBookMetadata {
   metadata_source: MetadataSource;
   field_sources: Record<string, MetadataSource | "manual">;
   conflicts: MetadataConflict[];
+  lowConfidenceFields?: string[];
 }
 
 export interface BookLookupResponse {
   found: boolean;
+  lookupStatus: LookupStatus;
   barcode: string;
+  rawBarcode: string;
   detectedFormat: BarcodeFormat;
   isIsbn: boolean;
+  checksumValid: boolean;
   isbn13: string | null;
   isbn10: string | null;
   source: MetadataSource | "none";
   matchedBookId: string | null;
   existingCopiesCount: number;
   metadata: NormalizedBookMetadata | null;
+  providerStatuses: ProviderStatus[];
+  missingFields: string[];
   warnings: string[];
   error?: string;
 }

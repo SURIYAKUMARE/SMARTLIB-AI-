@@ -11,10 +11,11 @@ Production full-stack library accessioning, dual barcode scanning, automated ISB
    - **Barcode Machine (HID Keyboard-Wedge)**: Supports wired USB, 2.4GHz wireless USB, USB OTG, and Bluetooth HID scanners with configurable `Enter`, `Tab`, or manual submit suffixes.
    - **Phone Camera / Webcam**: Real-time camera scanning via `@zxing/browser` and `MediaDevices` API with rear-camera preference, camera switching, torch/flashlight toggle (when supported), autofocus, sound/haptics, barcode image upload, and automatic camera resource cleanup.
    - **Manual Entry**: Type or paste ISBN-10, ISBN-13, or library barcodes.
-3. **Barcode Validation & Lookup Priority**:
-   - Validates ISBN-10 / ISBN-13 checksums, converts ISBN-10 ↔ ISBN-13, identifies non-ISBN barcodes (EAN-13, EAN-8, UPC-A, Code 128, Code 39, QR Code) without treating arbitrary URLs as ISBNs.
-   - Server-side lookup order: **Local Verified Catalogue → ISBN Cache → Imported Catalogue → Google Books API → Open Library API → Manual Entry / Title-Author Search**.
-   - Verifies edition ISBN match strictly and highlights conflicting metadata fields so staff can select the accurate value.
+3. **Multi-Source Barcode Lookup, Learning DB & Photo OCR**:
+   - Validates ISBN-10 / ISBN-13 checksums, converts ISBN-10 ↔ ISBN-13, preserves raw scanned barcodes verbatim (even on checksum failures), and distinguishes `invalid_checksum`, `not_found`, `api_auth_error`, `api_quota_exceeded`, `network_error`, `incomplete_metadata`, and `non_isbn_unmapped`.
+   - Server-side lookup priority: **Learned Barcode Mappings (`barcode_mappings`) → Local Verified Catalogue → ISBN Cache → Google Books API → Open Library API (Books, Editions, Authors, Works) → Library of Congress → Crossref → Internet Archive**.
+   - **Scan Book Photos Fallback**: Free client-side OCR via `tesseract.js` with canvas contrast/rotation preprocessing plus optional server-side `GEMINI_API_KEY` Vision extraction for Front Cover, Back Cover, Title Page, Copyright Page, Last Page, and Purchase Invoice (keeping printed MRP strictly separate from library purchase price).
+   - Verifies edition ISBN match strictly, displays per-field source provenance, and highlights conflicts and low-confidence OCR values before saving to permanently teach `barcode_mappings`.
 4. **Exact 24-Field Excel Form & Export**:
    - Populates and verifies all 24 exact columns matching `templates/book template.xlsx` (`book template.xlsx`), leaving unavailable fields blank (never fabricating Call Numbers, Editions, Volumes, Publisher Places, or Purchase Prices).
    - Saves atomically via PostgreSQL RPC `save_book_copy_transaction`, supports **Save and Scan Next** with Accession Number auto-increment, **Bulk Entry** session defaults, **Offline Draft Queue** via IndexedDB, **Excel Import**, and **Exact Original Template Excel Export**.
@@ -45,17 +46,21 @@ npm install
 
 1. Create a free-tier project at [https://supabase.com](https://supabase.com).
 2. Open the **SQL Editor** in your Supabase dashboard and run:
-   - `supabase/migrations/001_initial_schema.sql` (and `supabase/migrations/002_direct_workstation_access.sql` if upgrading an earlier install)
+   - `supabase/migrations/001_initial_schema.sql`
+   - `supabase/migrations/002_direct_workstation_access.sql` (if upgrading an earlier install)
+   - `supabase/migrations/003_advanced_identification.sql` (adds expanded metadata sources for Internet Archive / Library of Congress / Crossref / OCR / Gemini Vision and auto-learns `barcode_mappings`)
 3. Copy `.env.example` to `.env.local` and fill in your credentials:
 
 ```env
 NEXT_PUBLIC_SUPABASE_URL=https://YOUR_PROJECT_REF.supabase.co
 NEXT_PUBLIC_SUPABASE_ANON_KEY=YOUR_SUPABASE_ANON_KEY
 GOOGLE_BOOKS_API_KEY=
+GEMINI_API_KEY=
+GEMINI_MODEL=gemini-2.5-flash
 NEXT_PUBLIC_APP_URL=http://localhost:3000
 ```
 
-> **Note**: `GOOGLE_BOOKS_API_KEY` is optional (server-side only). `SUPABASE_SERVICE_ROLE_KEY` is also optional (server-side only) if you want administrators to create staff accounts directly from `/users` without visiting the Supabase Auth dashboard.
+> **Note**: `GOOGLE_BOOKS_API_KEY`, `GEMINI_API_KEY`, and `SUPABASE_SERVICE_ROLE_KEY` are optional and strictly server-side. Client-side book photo OCR works completely free via `tesseract.js` without `GEMINI_API_KEY`.
 
 ### 3. Run Locally
 

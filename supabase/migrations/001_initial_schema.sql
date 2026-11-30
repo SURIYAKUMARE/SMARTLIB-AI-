@@ -123,7 +123,11 @@ CREATE TABLE IF NOT EXISTS public.books (
   language TEXT,
   cover_url TEXT,
   metadata_source TEXT NOT NULL DEFAULT 'manual'
-    CHECK (metadata_source IN ('local_db', 'isbn_cache', 'excel_import', 'google_books', 'open_library', 'merged', 'manual')),
+    CHECK (metadata_source IN (
+      'local_db', 'isbn_cache', 'excel_import', 'google_books', 'open_library',
+      'internet_archive', 'library_of_congress', 'crossref',
+      'ocr', 'gemini_vision', 'ocr_merged', 'merged', 'manual'
+    )),
   field_sources JSONB NOT NULL DEFAULT '{}'::jsonb,
   created_by UUID REFERENCES public.profiles(id) ON DELETE SET NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),

@@ -12,6 +12,7 @@ export interface OpenLibraryFetchResult {
   metadata: NormalizedBookMetadata | null;
   rawPayload?: unknown;
   error?: string;
+  status: "found" | "not_found" | "quota_exceeded" | "network_error";
 }
 
 interface OpenLibraryDataEntry {
@@ -47,6 +48,17 @@ interface OpenLibraryEditionJson {
   subjects?: string[];
   covers?: number[];
   authors?: Array<{ key?: string }>;
+  works?: Array<{ key?: string }>;
+}
+
+interface OpenLibraryAuthorJson {
+  name?: string;
+  personal_name?: string;
+}
+
+interface OpenLibraryWorkJson {
+  subjects?: string[];
+  description?: string | { value?: string };
 }
 
 async function fetchJsonSafe<T>(url: string, timeoutMs = 6000): Promise<{
@@ -89,7 +101,8 @@ async function fetchJsonSafe<T>(url: string, timeoutMs = 6000): Promise<{
 }
 
 /**
- * Fetches verified edition metadata from Open Library Books Data API + Edition ISBN endpoint.
+ * Fetches verified edition metadata from Open Library Books Data API,
+ * Edition ISBN endpoints (both ISBN-13 & ISBN-10), Author endpoints, and Work endpoints.
  */
 export async function lookupOpenLibraryByIsbn(
   isbn13: string,
@@ -98,22 +111,45 @@ export async function lookupOpenLibraryByIsbn(
   const candidates = isbn10 ? [isbn13, isbn10] : [isbn13];
   const bibkeys = candidates.map((c) => `ISBN:${c}`).join(",");
   const booksApiUrl = `https://openlibrary.org/api/books?bibkeys=${encodeURIComponent(bibkeys)}&jscmd=data&format=json`;
-  const editionUrl = `https://openlibrary.org/isbn/${encodeURIComponent(isbn13)}.json`;
+  const edition13Url = `https://openlibrary.org/isbn/${encodeURIComponent(isbn13)}.json`;
 
-  const [booksResp, editionResp] = await Promise.all([
+  const [booksResp, edition13Resp, edition10Resp] = await Promise.all([
     fetchJsonSafe<Record<string, OpenLibraryDataEntry>>(booksApiUrl),
-    fetchJsonSafe<OpenLibraryEditionJson>(editionUrl),
+    fetchJsonSafe<OpenLibraryEditionJson>(edition13Url),
+    isbn10
+      ? fetchJsonSafe<OpenLibraryEditionJson>(
+          `https://openlibrary.org/isbn/${encodeURIComponent(isbn10)}.json`
+        )
+      : Promise.resolve({ ok: false, status: 404 } as {
+          ok: boolean;
+          status: number;
+          data?: OpenLibraryEditionJson;
+          error?: string;
+        }),
   ]);
 
-  if (!booksResp.ok && !editionResp.ok) {
-    if (booksResp.error || editionResp.error) {
+  if (!booksResp.ok && !edition13Resp.ok && !edition10Resp.ok) {
+    if (
+      booksResp.status === 429 ||
+      edition13Resp.status === 429 ||
+      edition10Resp.status === 429
+    ) {
       return {
         found: false,
         metadata: null,
-        error: booksResp.error ?? editionResp.error,
+        status: "quota_exceeded",
+        error: "Open Library rate limit exceeded.",
       };
     }
-    return { found: false, metadata: null };
+    if (booksResp.error || edition13Resp.error) {
+      return {
+        found: false,
+        metadata: null,
+        status: "network_error",
+        error: booksResp.error ?? edition13Resp.error,
+      };
+    }
+    return { found: false, metadata: null, status: "not_found" };
   }
 
   let dataEntry: OpenLibraryDataEntry | undefined;
@@ -126,10 +162,12 @@ export async function lookupOpenLibraryByIsbn(
     }
   }
 
-  const editionEntry = editionResp.ok ? editionResp.data : undefined;
+  const editionEntry =
+    (edition13Resp.ok ? edition13Resp.data : undefined) ??
+    (edition10Resp.ok ? edition10Resp.data : undefined);
 
   if (!dataEntry && !editionEntry) {
-    return { found: false, metadata: null };
+    return { found: false, metadata: null, status: "not_found" };
   }
 
   // Strict ISBN verification against returned identifiers
@@ -140,18 +178,50 @@ export async function lookupOpenLibraryByIsbn(
     ...(editionEntry?.isbn_10 ?? []),
   ];
 
-  // If Open Library returned explicit ISBN identifiers, confirm they match the queried edition
   if (returnedIsbns.length > 0 && !matchesQueriedIsbn(isbn13, isbn10, returnedIsbns)) {
-    return { found: false, metadata: null };
+    return { found: false, metadata: null, status: "not_found" };
   }
 
   const title = dataEntry?.title?.trim() || editionEntry?.title?.trim();
   if (!title) {
-    return { found: false, metadata: null };
+    return { found: false, metadata: null, status: "not_found" };
   }
 
   const subtitle = dataEntry?.subtitle?.trim() || editionEntry?.subtitle?.trim() || null;
-  const authors = normalizeTextList(dataEntry?.authors?.map((a) => a.name));
+  let authors = normalizeTextList(dataEntry?.authors?.map((a) => a.name));
+
+  // Resolve author names via Open Library /authors/OL...A.json when edition endpoint has keys without names
+  if (authors.length === 0 && editionEntry?.authors?.length) {
+    const authorPromises = editionEntry.authors
+      .slice(0, 5)
+      .map((a) => a.key)
+      .filter((k): k is string => Boolean(k && k.startsWith("/authors/")))
+      .map((key) =>
+        fetchJsonSafe<OpenLibraryAuthorJson>(`https://openlibrary.org${key}.json`, 4000)
+      );
+    const authorResps = await Promise.all(authorPromises);
+    authors = normalizeTextList(
+      authorResps.map((r) => (r.ok ? r.data?.name ?? r.data?.personal_name : undefined))
+    );
+  }
+
+  let workSubjects: string[] = [];
+  let workDescription: string | null = null;
+  if (editionEntry?.works?.[0]?.key && editionEntry.works[0].key.startsWith("/works/")) {
+    const workResp = await fetchJsonSafe<OpenLibraryWorkJson>(
+      `https://openlibrary.org${editionEntry.works[0].key}.json`,
+      4000
+    );
+    if (workResp.ok && workResp.data) {
+      workSubjects = workResp.data.subjects ?? [];
+      if (typeof workResp.data.description === "string") {
+        workDescription = workResp.data.description;
+      } else if (workResp.data.description?.value) {
+        workDescription = workResp.data.description.value;
+      }
+    }
+  }
+
   const publisherName =
     dataEntry?.publishers?.[0]?.name?.trim() || editionEntry?.publishers?.[0]?.trim() || null;
   const publisherPlace =
@@ -164,6 +234,7 @@ export async function lookupOpenLibraryByIsbn(
   const subjects = normalizeTextList([
     ...(dataEntry?.subjects?.map((s) => s.name) ?? []),
     ...(editionEntry?.subjects ?? []),
+    ...workSubjects.slice(0, 6),
   ]);
 
   let coverUrl = sanitizeCoverUrl(
@@ -191,6 +262,7 @@ export async function lookupOpenLibraryByIsbn(
 
   return {
     found: true,
+    status: "found",
     rawPayload: { dataEntry, editionEntry },
     metadata: {
       isbn_13: isbn13,
@@ -206,7 +278,7 @@ export async function lookupOpenLibraryByIsbn(
       publisher_place: publisherPlace,
       subjects,
       keywords: subjects,
-      description: null,
+      description: workDescription?.trim() || null,
       language: null,
       cover_url: coverUrl,
       metadata_source: "open_library",
@@ -217,11 +289,11 @@ export async function lookupOpenLibraryByIsbn(
 }
 
 /**
- * Searches Open Library by title or author when an ISBN barcode is not found.
+ * Searches Open Library by title, author, publisher, ISBN, edition, or general query.
  */
 export async function searchOpenLibrary(
   query: string,
-  searchType: "title" | "author" | "general" = "general"
+  searchType: "title" | "author" | "publisher" | "isbn" | "edition" | "general" = "general"
 ): Promise<{ results: NormalizedBookMetadata[]; error?: string }> {
   const trimmed = query.trim();
   if (!trimmed) return { results: [] };
@@ -231,6 +303,10 @@ export async function searchOpenLibrary(
     url.searchParams.set("title", trimmed);
   } else if (searchType === "author") {
     url.searchParams.set("author", trimmed);
+  } else if (searchType === "publisher") {
+    url.searchParams.set("publisher", trimmed);
+  } else if (searchType === "isbn") {
+    url.searchParams.set("isbn", trimmed.replace(/[^0-9Xx]/g, ""));
   } else {
     url.searchParams.set("q", trimmed);
   }
