@@ -1,0 +1,61 @@
+"use client";
+
+import * as React from "react";
+import type { LibrarySettings } from "@/types";
+
+export const DEFAULT_LIBRARY_SETTINGS: LibrarySettings = {
+  library_name: "College Central Library",
+  library_logo_url: null,
+  default_book_type: "Book",
+  state_options: [
+    "Available",
+    "Good",
+    "New",
+    "Reference Only",
+    "Damaged",
+    "Binding",
+    "Missing",
+  ],
+  default_state: "Available",
+  accession_auto_increment: true,
+  accession_prefix: "",
+  preferred_scanner_mode: "hardware",
+  hardware_scanner_suffix: "enter",
+  scanner_sound_enabled: true,
+  scanner_vibration_enabled: true,
+  default_timezone: "Asia/Kolkata",
+  session_defaults: {},
+  departments: [],
+  locations: [],
+};
+
+export function useSettings() {
+  const [settings, setSettings] = React.useState<LibrarySettings>(DEFAULT_LIBRARY_SETTINGS);
+  const [loading, setLoading] = React.useState(true);
+  const [error, setError] = React.useState<string | null>(null);
+
+  const refresh = React.useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/settings", { cache: "no-store" });
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        setError(body.error ?? `HTTP ${res.status}`);
+        return;
+      }
+      const data = (await res.json()) as LibrarySettings;
+      setSettings(data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load settings");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  return { settings, loading, error, refresh, setSettings };
+}

@@ -1,0 +1,236 @@
+import { NextResponse } from "next/server";
+import { getAuthenticatedContext } from "@/lib/auth/session";
+import { saveBookPayloadSchema } from "@/lib/validation/bookSchema";
+import { normalizeIsbn } from "@/services/isbnNormalizer";
+import { normalizeTextList } from "@/lib/metadata/normalize";
+import { mapBookCopyToExcelEntry } from "@/lib/excel/copyMapper";
+import type { BookCopyRecord } from "@/types";
+
+export async function GET(request: Request) {
+  const auth = await getAuthenticatedContext();
+  if (!auth.ok) return auth.response;
+
+  const { supabase } = auth.ctx;
+  const { searchParams } = new URL(request.url);
+
+  const page = Math.max(1, Number(searchParams.get("page") ?? "1") || 1);
+  const pageSize = Math.min(100, Math.max(1, Number(searchParams.get("pageSize") ?? "25") || 25));
+  const search = searchParams.get("search")?.trim() ?? "";
+  const department = searchParams.get("department")?.trim() ?? "";
+  const location = searchParams.get("location")?.trim() ?? "";
+  const publisher = searchParams.get("publisher")?.trim() ?? "";
+  const bookType = searchParams.get("bookType")?.trim() ?? "";
+  const verificationStatus = searchParams.get("verificationStatus")?.trim() ?? "";
+  const dateFrom = searchParams.get("dateFrom")?.trim() ?? "";
+  const dateTo = searchParams.get("dateTo")?.trim() ?? "";
+  const sortBy = searchParams.get("sortBy")?.trim() ?? "created_at";
+  const sortOrder = searchParams.get("sortOrder") === "asc";
+
+  let matchingBookIds: string[] | null = null;
+
+  if (search || publisher) {
+    let bookSearch = supabase.from("books").select("id");
+    if (search) {
+      const escaped = search.replace(/[%_,]/g, "");
+      bookSearch = bookSearch.or(
+        `title.ilike.%${escaped}%,isbn_13.ilike.%${escaped}%,isbn_10.ilike.%${escaped}%,publisher_name.ilike.%${escaped}%`
+      );
+    }
+    if (publisher) {
+      bookSearch = bookSearch.ilike("publisher_name", `%${publisher}%`);
+    }
+    const { data: matchedBooks } = await bookSearch.limit(500);
+    matchingBookIds = (matchedBooks ?? []).map((b) => b.id as string);
+  }
+
+  let query = supabase
+    .from("book_copies")
+    .select("*, book:books(*)", { count: "exact" });
+
+  if (department) query = query.eq("department", department);
+  if (location) query = query.eq("location", location);
+  if (bookType) query = query.eq("book_type", bookType);
+  if (verificationStatus) query = query.eq("verification_status", verificationStatus);
+  if (dateFrom) query = query.gte("date_of_entry", dateFrom);
+  if (dateTo) query = query.lte("date_of_entry", dateTo);
+
+  if (search) {
+    const escaped = search.replace(/[%_,]/g, "");
+    if (matchingBookIds && matchingBookIds.length > 0) {
+      query = query.or(
+        `accession_number.ilike.%${escaped}%,book_id.in.(${matchingBookIds.join(",")})`
+      );
+    } else {
+      query = query.ilike("accession_number", `%${escaped}%`);
+    }
+  } else if (publisher) {
+    if (matchingBookIds && matchingBookIds.length > 0) {
+      query = query.in("book_id", matchingBookIds);
+    } else {
+      return NextResponse.json({
+        items: [],
+        total: 0,
+        page,
+        pageSize,
+        totalPages: 0,
+      });
+    }
+  }
+
+  const allowedSortCols = new Set(["created_at", "accession_number", "date_of_entry", "department"]);
+  const orderCol = allowedSortCols.has(sortBy) ? sortBy : "created_at";
+
+  const from = (page - 1) * pageSize;
+  const to = from + pageSize - 1;
+
+  const { data, count, error } = await query
+    .order(orderCol, { ascending: sortOrder })
+    .range(from, to);
+
+  if (error) {
+    return NextResponse.json(
+      { error: `Failed to fetch book catalogue: ${error.message}` },
+      { status: 500 }
+    );
+  }
+
+  const items = ((data ?? []) as BookCopyRecord[]).map((copy) => ({
+    ...copy,
+    excelEntry: mapBookCopyToExcelEntry(copy),
+  }));
+
+  const total = count ?? 0;
+
+  return NextResponse.json({
+    items,
+    total,
+    page,
+    pageSize,
+    totalPages: Math.ceil(total / pageSize),
+  });
+}
+
+export async function POST(request: Request) {
+  const auth = await getAuthenticatedContext();
+  if (!auth.ok) return auth.response;
+
+  let body: unknown;
+  try {
+    body = await request.json();
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON request body." }, { status: 400 });
+  }
+
+  const parsed = saveBookPayloadSchema.safeParse(body);
+  if (!parsed.success) {
+    return NextResponse.json(
+      {
+        error: "Validation failed",
+        details: parsed.error.flatten(),
+      },
+      { status: 400 }
+    );
+  }
+
+  const { entry, extraAuthors, description, language, coverUrl, metadataSource, fieldSources } =
+    parsed.data;
+
+  let isbn13: string | null = null;
+  let isbn10: string | null = parsed.data.isbn10 ?? null;
+  if (entry.isbn13.trim()) {
+    const norm = normalizeIsbn(entry.isbn13);
+    if (norm.isValid && norm.isbn13) {
+      isbn13 = norm.isbn13;
+      isbn10 = isbn10 ?? norm.isbn10;
+    } else {
+      isbn13 = entry.isbn13.trim();
+    }
+  }
+
+  const authors = normalizeTextList([
+    entry.author1,
+    entry.auth2,
+    entry.auth3,
+    ...(extraAuthors ?? []),
+  ]);
+
+  const subjects = normalizeTextList([entry.subjectName]);
+  const keywords = normalizeTextList(
+    entry.keyword
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+  );
+
+  const pageCount = entry.page.trim() ? Number(entry.page.trim()) : null;
+  const price = entry.price.trim() ? Number(entry.price.trim()) : null;
+
+  const { supabase } = auth.ctx;
+  const { data, error } = await supabase.rpc("save_book_copy_transaction", {
+    p_accession_number: entry.accessionNumber.trim(),
+    p_isbn_13: isbn13,
+    p_isbn_10: isbn10,
+    p_title: entry.title.trim(),
+    p_subtitle: entry.subTitle.trim() || null,
+    p_authors: authors,
+    p_page_count: pageCount,
+    p_edition: entry.edition.trim() || null,
+    p_volume: entry.volume.trim() || null,
+    p_publisher_name: entry.publisherName.trim() || null,
+    p_publisher_year: entry.publisherYear.trim() || null,
+    p_publisher_place: entry.publisherPlace.trim() || null,
+    p_subjects: subjects,
+    p_keywords: keywords,
+    p_description: description ?? null,
+    p_language: language ?? null,
+    p_cover_url: coverUrl ?? null,
+    p_metadata_source: metadataSource,
+    p_field_sources: fieldSources,
+    p_raw_scanned_barcode: parsed.data.rawScannedBarcode ?? null,
+    p_detected_format: parsed.data.detectedFormat ?? null,
+    p_scanner_mode: parsed.data.scannerMode,
+    p_call_number: entry.callNumber.trim() || null,
+    p_price: price,
+    p_department: entry.department.trim() || null,
+    p_location: entry.location.trim() || null,
+    p_book_type: entry.bookType || null,
+    p_bill_number: entry.billNumber.trim() || null,
+    p_bill_date: entry.billDate.trim() || null,
+    p_date_of_entry: entry.dateOfEntry.trim(),
+    p_state: entry.state.trim() || null,
+    p_copy_overrides: {
+      title: entry.title.trim(),
+      subtitle: entry.subTitle.trim() || null,
+      authors,
+      page_count: pageCount,
+      edition: entry.edition.trim() || null,
+      volume: entry.volume.trim() || null,
+      publisher_name: entry.publisherName.trim() || null,
+      publisher_year: entry.publisherYear.trim() || null,
+      publisher_place: entry.publisherPlace.trim() || null,
+      subject_name: entry.subjectName.trim() || null,
+      keyword: entry.keyword.trim() || null,
+    },
+    p_verification_status: parsed.data.verificationStatus,
+    p_link_barcode_mapping: parsed.data.linkBarcodeMapping,
+    p_overwrite_existing: parsed.data.overwriteExisting,
+  });
+
+  if (error) {
+    if (error.message.includes("DUPLICATE_ACCESSION")) {
+      return NextResponse.json(
+        {
+          error: `Accession Number "${entry.accessionNumber}" already exists in the library catalogue.`,
+          code: "DUPLICATE_ACCESSION",
+        },
+        { status: 409 }
+      );
+    }
+    return NextResponse.json(
+      { error: `Failed to save book record: ${error.message}` },
+      { status: 500 }
+    );
+  }
+
+  return NextResponse.json({ success: true, result: data }, { status: 201 });
+}

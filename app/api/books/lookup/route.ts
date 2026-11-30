@@ -1,0 +1,44 @@
+import { NextResponse } from "next/server";
+import { getAuthenticatedContext } from "@/lib/auth/session";
+import { checkRateLimit } from "@/lib/rate-limit";
+import { lookupBookByBarcode, searchBooksByText } from "@/services/bookLookupService";
+
+export async function GET(request: Request) {
+  const auth = await getAuthenticatedContext();
+  if (!auth.ok) return auth.response;
+
+  const rate = checkRateLimit(`lookup:${auth.ctx.userId}`, 90, 60_000);
+  if (!rate.allowed) {
+    return NextResponse.json(
+      { error: "Too many lookup requests. Please wait a moment and try again." },
+      { status: 429 }
+    );
+  }
+
+  const { searchParams } = new URL(request.url);
+  const barcode = searchParams.get("barcode")?.trim();
+  const format = searchParams.get("format")?.trim() || null;
+  const query = searchParams.get("q")?.trim();
+  const searchType = (searchParams.get("type")?.trim() || "general") as
+    | "title"
+    | "author"
+    | "general";
+
+  if (barcode) {
+    const result = await lookupBookByBarcode(barcode, {
+      hintedFormat: format,
+      supabase: auth.ctx.supabase,
+    });
+    return NextResponse.json(result, { status: result.error ? 400 : 200 });
+  }
+
+  if (query) {
+    const searchResult = await searchBooksByText(query, searchType, auth.ctx.supabase);
+    return NextResponse.json(searchResult);
+  }
+
+  return NextResponse.json(
+    { error: "Provide either `barcode` or `q` search query parameter." },
+    { status: 400 }
+  );
+}

@@ -1,0 +1,299 @@
+import type { NormalizedBookMetadata } from "@/types";
+import {
+  extractYear,
+  matchesQueriedIsbn,
+  normalizeTextList,
+  sanitizeCoverUrl,
+} from "@/lib/metadata/normalize";
+import { normalizeIsbn } from "@/services/isbnNormalizer";
+
+export interface OpenLibraryFetchResult {
+  found: boolean;
+  metadata: NormalizedBookMetadata | null;
+  rawPayload?: unknown;
+  error?: string;
+}
+
+interface OpenLibraryDataEntry {
+  title?: string;
+  subtitle?: string;
+  authors?: Array<{ name?: string }>;
+  publishers?: Array<{ name?: string }>;
+  publish_places?: Array<{ name?: string }>;
+  publish_date?: string;
+  number_of_pages?: number;
+  subjects?: Array<{ name?: string }>;
+  identifiers?: {
+    isbn_10?: string[];
+    isbn_13?: string[];
+  };
+  cover?: {
+    large?: string;
+    medium?: string;
+    small?: string;
+  };
+}
+
+interface OpenLibraryEditionJson {
+  title?: string;
+  subtitle?: string;
+  edition_name?: string;
+  publishers?: string[];
+  publish_places?: string[];
+  publish_date?: string;
+  number_of_pages?: number;
+  isbn_10?: string[];
+  isbn_13?: string[];
+  subjects?: string[];
+  covers?: number[];
+  authors?: Array<{ key?: string }>;
+}
+
+async function fetchJsonSafe<T>(url: string, timeoutMs = 6000): Promise<{
+  ok: boolean;
+  status: number;
+  data?: T;
+  error?: string;
+}> {
+  for (let attempt = 0; attempt <= 1; attempt++) {
+    try {
+      const response = await fetch(url, {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        signal: AbortSignal.timeout(timeoutMs),
+        cache: "no-store",
+      });
+      if (response.status === 429 || response.status >= 500) {
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 350));
+          continue;
+        }
+      }
+      if (!response.ok) {
+        return { ok: false, status: response.status };
+      }
+      const data = (await response.json()) as T;
+      return { ok: true, status: response.status, data };
+    } catch (err) {
+      if (attempt === 1) {
+        return {
+          ok: false,
+          status: 0,
+          error: err instanceof Error ? err.message : "Open Library network error",
+        };
+      }
+      await new Promise((r) => setTimeout(r, 350));
+    }
+  }
+  return { ok: false, status: 0, error: "Open Library request failed" };
+}
+
+/**
+ * Fetches verified edition metadata from Open Library Books Data API + Edition ISBN endpoint.
+ */
+export async function lookupOpenLibraryByIsbn(
+  isbn13: string,
+  isbn10: string | null = null
+): Promise<OpenLibraryFetchResult> {
+  const candidates = isbn10 ? [isbn13, isbn10] : [isbn13];
+  const bibkeys = candidates.map((c) => `ISBN:${c}`).join(",");
+  const booksApiUrl = `https://openlibrary.org/api/books?bibkeys=${encodeURIComponent(bibkeys)}&jscmd=data&format=json`;
+  const editionUrl = `https://openlibrary.org/isbn/${encodeURIComponent(isbn13)}.json`;
+
+  const [booksResp, editionResp] = await Promise.all([
+    fetchJsonSafe<Record<string, OpenLibraryDataEntry>>(booksApiUrl),
+    fetchJsonSafe<OpenLibraryEditionJson>(editionUrl),
+  ]);
+
+  if (!booksResp.ok && !editionResp.ok) {
+    if (booksResp.error || editionResp.error) {
+      return {
+        found: false,
+        metadata: null,
+        error: booksResp.error ?? editionResp.error,
+      };
+    }
+    return { found: false, metadata: null };
+  }
+
+  let dataEntry: OpenLibraryDataEntry | undefined;
+  if (booksResp.ok && booksResp.data) {
+    for (const key of candidates.map((c) => `ISBN:${c}`)) {
+      if (booksResp.data[key]) {
+        dataEntry = booksResp.data[key];
+        break;
+      }
+    }
+  }
+
+  const editionEntry = editionResp.ok ? editionResp.data : undefined;
+
+  if (!dataEntry && !editionEntry) {
+    return { found: false, metadata: null };
+  }
+
+  // Strict ISBN verification against returned identifiers
+  const returnedIsbns = [
+    ...(dataEntry?.identifiers?.isbn_13 ?? []),
+    ...(dataEntry?.identifiers?.isbn_10 ?? []),
+    ...(editionEntry?.isbn_13 ?? []),
+    ...(editionEntry?.isbn_10 ?? []),
+  ];
+
+  // If Open Library returned explicit ISBN identifiers, confirm they match the queried edition
+  if (returnedIsbns.length > 0 && !matchesQueriedIsbn(isbn13, isbn10, returnedIsbns)) {
+    return { found: false, metadata: null };
+  }
+
+  const title = dataEntry?.title?.trim() || editionEntry?.title?.trim();
+  if (!title) {
+    return { found: false, metadata: null };
+  }
+
+  const subtitle = dataEntry?.subtitle?.trim() || editionEntry?.subtitle?.trim() || null;
+  const authors = normalizeTextList(dataEntry?.authors?.map((a) => a.name));
+  const publisherName =
+    dataEntry?.publishers?.[0]?.name?.trim() || editionEntry?.publishers?.[0]?.trim() || null;
+  const publisherPlace =
+    dataEntry?.publish_places?.[0]?.name?.trim() || editionEntry?.publish_places?.[0]?.trim() || null;
+  const publisherYear = extractYear(dataEntry?.publish_date ?? editionEntry?.publish_date);
+  const rawPages = dataEntry?.number_of_pages ?? editionEntry?.number_of_pages ?? null;
+  const pageCount = typeof rawPages === "number" && rawPages > 0 ? rawPages : null;
+  const edition = editionEntry?.edition_name?.trim() || null;
+
+  const subjects = normalizeTextList([
+    ...(dataEntry?.subjects?.map((s) => s.name) ?? []),
+    ...(editionEntry?.subjects ?? []),
+  ]);
+
+  let coverUrl = sanitizeCoverUrl(
+    dataEntry?.cover?.large ?? dataEntry?.cover?.medium ?? dataEntry?.cover?.small ?? null
+  );
+  if (!coverUrl && editionEntry?.covers && editionEntry.covers.length > 0 && editionEntry.covers[0] > 0) {
+    coverUrl = `https://covers.openlibrary.org/b/id/${editionEntry.covers[0]}-L.jpg`;
+  }
+
+  const fieldSources: Record<string, "open_library"> = {
+    title: "open_library",
+  };
+  if (subtitle) fieldSources.subtitle = "open_library";
+  if (authors.length > 0) fieldSources.authors = "open_library";
+  if (publisherName) fieldSources.publisher_name = "open_library";
+  if (publisherYear) fieldSources.publisher_year = "open_library";
+  if (publisherPlace) fieldSources.publisher_place = "open_library";
+  if (pageCount) fieldSources.page_count = "open_library";
+  if (edition) fieldSources.edition = "open_library";
+  if (subjects.length > 0) {
+    fieldSources.subjects = "open_library";
+    fieldSources.keywords = "open_library";
+  }
+  if (coverUrl) fieldSources.cover_url = "open_library";
+
+  return {
+    found: true,
+    rawPayload: { dataEntry, editionEntry },
+    metadata: {
+      isbn_13: isbn13,
+      isbn_10: isbn10,
+      title,
+      subtitle,
+      authors,
+      page_count: pageCount,
+      edition,
+      volume: null,
+      publisher_name: publisherName,
+      publisher_year: publisherYear,
+      publisher_place: publisherPlace,
+      subjects,
+      keywords: subjects,
+      description: null,
+      language: null,
+      cover_url: coverUrl,
+      metadata_source: "open_library",
+      field_sources: fieldSources,
+      conflicts: [],
+    },
+  };
+}
+
+/**
+ * Searches Open Library by title or author when an ISBN barcode is not found.
+ */
+export async function searchOpenLibrary(
+  query: string,
+  searchType: "title" | "author" | "general" = "general"
+): Promise<{ results: NormalizedBookMetadata[]; error?: string }> {
+  const trimmed = query.trim();
+  if (!trimmed) return { results: [] };
+
+  const url = new URL("https://openlibrary.org/search.json");
+  if (searchType === "title") {
+    url.searchParams.set("title", trimmed);
+  } else if (searchType === "author") {
+    url.searchParams.set("author", trimmed);
+  } else {
+    url.searchParams.set("q", trimmed);
+  }
+  url.searchParams.set("limit", "10");
+
+  interface SearchDoc {
+    title?: string;
+    subtitle?: string;
+    author_name?: string[];
+    publisher?: string[];
+    first_publish_year?: number;
+    number_of_pages_median?: number;
+    subject?: string[];
+    isbn?: string[];
+    cover_i?: number;
+  }
+
+  const resp = await fetchJsonSafe<{ docs?: SearchDoc[] }>(url.toString());
+  if (!resp.ok || !resp.data) {
+    return { results: [], error: resp.error };
+  }
+
+  const results: NormalizedBookMetadata[] = [];
+  for (const doc of resp.data.docs ?? []) {
+    if (!doc.title) continue;
+    let isbn13: string | null = null;
+    let isbn10: string | null = null;
+    for (const raw of doc.isbn ?? []) {
+      const norm = normalizeIsbn(raw);
+      if (norm.isValid) {
+        isbn13 = isbn13 ?? norm.isbn13;
+        isbn10 = isbn10 ?? norm.isbn10;
+        if (isbn13) break;
+      }
+    }
+
+    const coverUrl =
+      doc.cover_i && doc.cover_i > 0
+        ? `https://covers.openlibrary.org/b/id/${doc.cover_i}-L.jpg`
+        : null;
+
+    results.push({
+      isbn_13: isbn13,
+      isbn_10: isbn10,
+      title: doc.title.trim(),
+      subtitle: doc.subtitle?.trim() || null,
+      authors: normalizeTextList(doc.author_name),
+      page_count: doc.number_of_pages_median ?? null,
+      edition: null,
+      volume: null,
+      publisher_name: doc.publisher?.[0]?.trim() || null,
+      publisher_year: doc.first_publish_year ? String(doc.first_publish_year) : null,
+      publisher_place: null,
+      subjects: normalizeTextList(doc.subject?.slice(0, 6)),
+      keywords: normalizeTextList(doc.subject?.slice(0, 6)),
+      description: null,
+      language: null,
+      cover_url: coverUrl,
+      metadata_source: "open_library",
+      field_sources: { title: "open_library" },
+      conflicts: [],
+    });
+  }
+
+  return { results };
+}
