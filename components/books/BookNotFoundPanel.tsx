@@ -23,6 +23,7 @@ import type {
   NormalizedBookMetadata,
   OcrExtractionResult,
   ProviderStatus,
+  SecondarySearchCandidate,
 } from "@/types";
 
 const LOOKUP_STATUS_META: Record<
@@ -79,9 +80,11 @@ export function BookNotFoundPanel({
   lookupStatus = "not_found",
   providerStatuses = [],
   warnings = [],
+  autoOpenPhotoFallback = false,
   onRetrySearch,
   onSelectResult,
   onApplyOcrExtraction,
+  onSelectOnlineCandidate,
   onManualEntry,
   onSavePending,
 }: {
@@ -92,9 +95,14 @@ export function BookNotFoundPanel({
   lookupStatus?: LookupStatus;
   providerStatuses?: ProviderStatus[];
   warnings?: string[];
+  autoOpenPhotoFallback?: boolean;
   onRetrySearch: () => void;
   onSelectResult: (metadata: NormalizedBookMetadata, linkMapping: boolean) => void;
   onApplyOcrExtraction: (extraction: OcrExtractionResult) => void;
+  onSelectOnlineCandidate?: (
+    candidate: SecondarySearchCandidate,
+    extraction: OcrExtractionResult | null
+  ) => void;
   onManualEntry: () => void;
   onSavePending: () => void;
 }) {
@@ -113,7 +121,13 @@ export function BookNotFoundPanel({
   const [showAltSearch, setShowAltSearch] = React.useState(true);
   const [photoScannerMode, setPhotoScannerMode] = React.useState<
     "closed" | "camera" | "upload"
-  >("closed");
+  >(autoOpenPhotoFallback ? "upload" : "closed");
+
+  React.useEffect(() => {
+    if (autoOpenPhotoFallback) {
+      setPhotoScannerMode((curr) => (curr === "closed" ? "upload" : curr));
+    }
+  }, [autoOpenPhotoFallback]);
 
   const searchInputRef = React.useRef<HTMLInputElement | null>(null);
   const statusMeta = LOOKUP_STATUS_META[lookupStatus] ?? LOOKUP_STATUS_META.not_found;
@@ -265,11 +279,13 @@ export function BookNotFoundPanel({
         </ul>
       )}
 
-      {/* AI Book Photo Scanner (Tesseract.js + Optional Gemini Vision) */}
+      {/* AI Book Photo Scanner (Tesseract.js + Multimodal Vision + Automatic Secondary Search) */}
       {photoScannerMode !== "closed" && (
         <BookPhotoScanner
           initialCaptureMode={photoScannerMode}
+          showFallbackNotice={true}
           onApplyExtraction={onApplyOcrExtraction}
+          onSelectOnlineCandidate={onSelectOnlineCandidate}
           onSearchWithExtracted={(q, t) => {
             setShowAltSearch(true);
             setSearchQuery(q);

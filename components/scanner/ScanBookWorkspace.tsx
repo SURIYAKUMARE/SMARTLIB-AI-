@@ -13,6 +13,7 @@ import { ManualScanner } from "@/components/scanner/ManualScanner";
 import { BookPreviewCard } from "@/components/books/BookPreviewCard";
 import { BookDetailsForm } from "@/components/books/BookDetailsForm";
 import { BookNotFoundPanel } from "@/components/books/BookNotFoundPanel";
+import { DiscoveryProgressPanel } from "@/components/scanner/DiscoveryProgressPanel";
 import { useToast } from "@/components/ui/toast";
 import { useOnlineStatus } from "@/hooks/useOnlineStatus";
 import { incrementAccessionNumber } from "@/lib/barcode/accession";
@@ -29,7 +30,10 @@ import { ocrExtractionToNormalizedMetadata } from "@/services/bookOcrParser";
 import type {
   BarcodeFormat,
   BookLookupResponse,
+  DiscoverySessionSnapshot,
+  DiscoveryStageStatus,
   ExcelBookEntry,
+  FieldProvenance,
   LibrarySettings,
   LookupStatus,
   MetadataConflict,
@@ -38,7 +42,9 @@ import type {
   OcrExtractionResult,
   ProviderStatus,
   ScannerMode,
+  SecondarySearchCandidate,
   SessionDefaultsConfig,
+  SourceReference,
   VerificationStatus,
 } from "@/types";
 
@@ -139,6 +145,14 @@ export function ScanBookWorkspace({
   const [fieldSources, setFieldSources] = React.useState<
     Record<string, MetadataSource | "manual">
   >({});
+  const [fieldProvenance, setFieldProvenance] = React.useState<
+    Record<string, FieldProvenance>
+  >({});
+  const [sourceReferences, setSourceReferences] = React.useState<SourceReference[]>([]);
+  const [discoveryMethod, setDiscoveryMethod] = React.useState<string | null>(null);
+  const [discoveryStages, setDiscoveryStages] = React.useState<DiscoveryStageStatus[]>([]);
+  const [activeDiscoveryId, setActiveDiscoveryId] = React.useState<string | null>(null);
+  const discoverAbortRef = React.useRef<AbortController | null>(null);
   const [conflicts, setConflicts] = React.useState<MetadataConflict[]>([]);
   const [lowConfidenceFields, setLowConfidenceFields] = React.useState<string[]>([]);
   const [lastMetadata, setLastMetadata] = React.useState<NormalizedBookMetadata | null>(null);
@@ -154,6 +168,7 @@ export function ScanBookWorkspace({
     lookupStatus?: LookupStatus;
     providerStatuses?: ProviderStatus[];
     warnings: string[];
+    autoOpenPhotoFallback?: boolean;
   } | null>(null);
   const [formErrors, setFormErrors] = React.useState<
     Partial<Record<keyof ExcelBookEntry, string>>
@@ -221,6 +236,10 @@ export function ScanBookWorkspace({
       setLastMetadata(meta);
       setMetadataSource(meta.metadata_source);
       setFieldSources(meta.field_sources ?? {});
+      setFieldProvenance(meta.fieldProvenance ?? {});
+      if (meta.sourceUrls?.length) {
+        setSourceReferences(meta.sourceUrls);
+      }
       setConflicts(meta.conflicts ?? []);
       setLowConfidenceFields(meta.lowConfidenceFields ?? []);
       setExistingCopiesCount(options.existingCopies ?? 0);
@@ -240,6 +259,50 @@ export function ScanBookWorkspace({
       setShowForm(true);
     },
     [accessionNumber, notFoundState?.lookupStatus, sessionDefaults, settings]
+  );
+
+  const handleSelectOnlineCandidate = React.useCallback(
+    (candidate: SecondarySearchCandidate, extraction: OcrExtractionResult | null) => {
+      const ocrMeta = extraction ? ocrExtractionToNormalizedMetadata(extraction) : null;
+      const merged =
+        mergeMultipleMetadata([ocrMeta, candidate.metadata]) ?? candidate.metadata;
+
+      if (candidate.metadata.sourceUrls?.length) {
+        setSourceReferences((prev) => [...prev, ...candidate.metadata.sourceUrls!]);
+      } else if (candidate.sourceUrl) {
+        setSourceReferences((prev) => [
+          ...prev,
+          {
+            provider: candidate.metadata.metadata_source,
+            label: candidate.metadata.metadata_source,
+            url: candidate.sourceUrl,
+            title: candidate.metadata.title,
+            retrievedAt: new Date().toISOString(),
+          },
+        ]);
+      }
+
+      setDiscoveryMethod("photo_ocr_secondary_search");
+      populateFromMetadata(merged, {
+        scannedBarcode: notFoundState?.rawBarcode ?? rawScannedBarcode ?? "",
+        format: notFoundState?.detectedFormat ?? detectedFormat ?? "UNKNOWN",
+        linkMapping: true,
+      });
+
+      toast({
+        title: "Merged Book Photos + Online Edition",
+        description: `Applied "${merged.title}" (${candidate.verdict.replace(/_/g, " ")}). Review fields before saving.`,
+        variant: "success",
+      });
+    },
+    [
+      detectedFormat,
+      notFoundState?.detectedFormat,
+      notFoundState?.rawBarcode,
+      populateFromMetadata,
+      rawScannedBarcode,
+      toast,
+    ]
   );
 
   const handleApplyOcrExtraction = React.useCallback(
@@ -462,30 +525,121 @@ export function ScanBookWorkspace({
         return;
       }
 
-      try {
-        const res = await fetch(
-          `/api/books/lookup?barcode=${encodeURIComponent(
-            localValidation.rawBarcode
-          )}&format=${encodeURIComponent(localValidation.format)}`,
-          { cache: "no-store" }
-        );
-        const data = (await res.json()) as BookLookupResponse;
+      discoverAbortRef.current?.abort();
+      const abortCtrl = new AbortController();
+      discoverAbortRef.current = abortCtrl;
+      const discId = `disc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      setActiveDiscoveryId(discId);
+      setSourceReferences([]);
+      setFieldProvenance({});
+      setDiscoveryMethod(null);
+      setDiscoveryStages([
+        { key: "local_db", label: "Local Database", activeLabel: "Searching", state: "searching" },
+        { key: "google_books", label: "Google Books", activeLabel: "Searching", state: "waiting" },
+        { key: "open_library", label: "Open Library", activeLabel: "Searching", state: "waiting" },
+        { key: "google_search", label: "Google Search", activeLabel: "Searching", state: "waiting" },
+        { key: "gemini_research", label: "Gemini AI", activeLabel: "Researching", state: "waiting" },
+        { key: "openai_research", label: "OpenAI", activeLabel: "Researching", state: "waiting" },
+        {
+          key: "book_photo_scanner",
+          label: "Book Photo Scanner",
+          activeLabel: "Waiting for images",
+          state: "waiting",
+        },
+        { key: "ocr", label: "OCR", activeLabel: "Extracting information", state: "waiting" },
+        {
+          key: "secondary_search",
+          label: "Secondary Google Search",
+          activeLabel: "Researching",
+          state: "waiting",
+        },
+        {
+          key: "metadata_verification",
+          label: "Metadata Verification",
+          activeLabel: "Processing",
+          state: "waiting",
+        },
+        { key: "ready", label: "Book Details Ready", activeLabel: "Ready", state: "waiting" },
+      ]);
 
-        if (!res.ok || (data.error && !data.lookupStatus)) {
+      try {
+        const res = await fetch("/api/books/discover?stream=1", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/x-ndjson",
+          },
+          body: JSON.stringify({
+            action: "discover",
+            discoveryId: discId,
+            barcode: localValidation.rawBarcode,
+            format: localValidation.format,
+          }),
+          signal: abortCtrl.signal,
+          cache: "no-store",
+        });
+
+        let data: BookLookupResponse | null = null;
+        const ctype = res.headers.get("content-type") ?? "";
+
+        if (ctype.includes("application/x-ndjson") && res.body) {
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = "";
+
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split("\n");
+            buffer = lines.pop() ?? "";
+            for (const line of lines) {
+              const trimmed = line.trim();
+              if (!trimmed) continue;
+              try {
+                const ev = JSON.parse(trimmed) as {
+                  type?: string;
+                  snapshot?: DiscoverySessionSnapshot;
+                  result?: BookLookupResponse;
+                  error?: string;
+                };
+                if (ev.type === "progress" && ev.snapshot?.stages) {
+                  setDiscoveryStages(ev.snapshot.stages);
+                } else if (ev.type === "complete" && ev.result) {
+                  data = ev.result;
+                } else if (ev.type === "error" && ev.error) {
+                  throw new Error(ev.error);
+                }
+              } catch (parseErr) {
+                if (parseErr instanceof Error && parseErr.message && trimmed.includes('"error"')) {
+                  throw parseErr;
+                }
+              }
+            }
+          }
+        } else {
+          data = (await res.json()) as BookLookupResponse;
+        }
+
+        if (!data || !res.ok || (data.error && !data.lookupStatus)) {
           onStatsUpdate?.((s) => ({ ...s, failedLookups: s.failedLookups + 1 }));
           toast({
             title: "Barcode Lookup Issue",
-            description: data.error ?? `Server returned HTTP ${res.status}`,
+            description: data?.error ?? `Server returned HTTP ${res.status}`,
             variant: "error",
           });
           void logScanEvent({
             rawBarcode: localValidation.rawBarcode,
             detectedFormat: localValidation.format,
             scanResult: "api_error",
-            errorMessage: data.error ?? `HTTP ${res.status}`,
+            errorMessage: data?.error ?? `HTTP ${res.status}`,
           });
           return;
         }
+
+        if (data.stages?.length) setDiscoveryStages(data.stages);
+        if (data.sourceReferences?.length) setSourceReferences(data.sourceReferences);
+        if (data.discoveryMethod) setDiscoveryMethod(data.discoveryMethod);
 
         if (data.found && data.metadata) {
           if (data.isbn13) {
@@ -610,6 +764,7 @@ export function ScanBookWorkspace({
             lookupStatus: data.lookupStatus ?? "not_found",
             providerStatuses: data.providerStatuses ?? [],
             warnings: data.warnings ?? [],
+            autoOpenPhotoFallback: Boolean(data.requiresPhotoFallback ?? true),
           });
           setShowForm(true);
 
@@ -622,7 +777,15 @@ export function ScanBookWorkspace({
             errorMessage: data.warnings?.[0] ?? "Book not found",
           });
         }
-      } catch {
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          toast({
+            title: "Discovery Stopped",
+            description: "Search stopped. You can retry failed sources, scan book photos, or enter details manually.",
+            variant: "info",
+          });
+          return;
+        }
         onStatsUpdate?.((s) => ({ ...s, failedLookups: s.failedLookups + 1 }));
         const blank = applySessionDefaults(
           createEmptyExcelBookEntry(accessionNumber.trim(), settings.default_timezone),
@@ -650,13 +813,14 @@ export function ScanBookWorkspace({
           lookupStatus: "network_error",
           providerStatuses: [],
           warnings: [
-            "Network request to book lookup API failed. Retry search, scan book photos, or enter details manually.",
+            "Network request to book discovery API failed. Retry search, scan book photos, or enter details manually.",
           ],
+          autoOpenPhotoFallback: true,
         });
         setShowForm(true);
         toast({
           title: "Lookup Network Error",
-          description: "Unable to contact lookup service. Use Retry Search or Scan Book Photos below.",
+          description: "Unable to contact discovery service. Use Retry Search or Scan Book Photos below.",
           variant: "error",
         });
       } finally {
@@ -679,8 +843,24 @@ export function ScanBookWorkspace({
     ]
   );
 
+  const handleStopDiscovery = React.useCallback(() => {
+    discoverAbortRef.current?.abort();
+    if (activeDiscoveryId) {
+      void fetch("/api/books/discover", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "stop", discoveryId: activeDiscoveryId }),
+      }).catch(() => {});
+    }
+    setLookupLoading(false);
+    setDiscoveryStages((prev) =>
+      prev.map((st) => (st.state === "searching" ? { ...st, state: "skipped", message: "Stopped" } : st))
+    );
+  }, [activeDiscoveryId]);
+
   const resetForNextBook = React.useCallback(
     (advanceAccession: boolean) => {
+      discoverAbortRef.current?.abort();
       const nextAcc =
         advanceAccession && autoIncrement
           ? incrementAccessionNumber(accessionNumber, settings.accession_prefix)
@@ -688,6 +868,11 @@ export function ScanBookWorkspace({
       setAccessionNumber(nextAcc);
       setShowForm(false);
       setNotFoundState(null);
+      setDiscoveryStages([]);
+      setActiveDiscoveryId(null);
+      setSourceReferences([]);
+      setFieldProvenance({});
+      setDiscoveryMethod(null);
       setRawScannedBarcode(null);
       setDetectedFormat(null);
       setLinkBarcodeMapping(false);
@@ -813,6 +998,9 @@ export function ScanBookWorkspace({
             coverUrl: overridePayload?.customCover ?? coverUrl,
             metadataSource: finalMetaSource,
             fieldSources,
+            fieldProvenance,
+            sourceReferences,
+            discoveryMethod,
             rawScannedBarcode: overridePayload?.customBarcode ?? rawScannedBarcode,
             detectedFormat: overridePayload?.customFormat ?? detectedFormat,
             scannerMode: isBulkMode ? "bulk" : scannerMode,
@@ -879,8 +1067,10 @@ export function ScanBookWorkspace({
       coverUrl,
       description,
       detectedFormat,
+      discoveryMethod,
       entry,
       extraAuthors,
+      fieldProvenance,
       fieldSources,
       isBulkMode,
       isOnline,
@@ -893,6 +1083,7 @@ export function ScanBookWorkspace({
       refreshPendingCount,
       resetForNextBook,
       scannerMode,
+      sourceReferences,
       toast,
       verificationStatus,
     ]
@@ -963,26 +1154,58 @@ export function ScanBookWorkspace({
             </h2>
           </div>
 
-          <button
-            type="button"
-            disabled={!isScannerUnlocked}
-            onClick={() => {
-              setNotFoundState(null);
-              setMetadataSource("manual");
-              setVerificationStatus("pending_verification");
-              setEntry(
-                applySessionDefaults(
-                  createEmptyExcelBookEntry(accessionNumber.trim(), settings.default_timezone),
-                  settings,
-                  sessionDefaults
-                )
-              );
-              setShowForm(true);
-            }}
-            className="text-xs font-medium text-[#065F46] hover:underline disabled:opacity-40 cursor-pointer"
-          >
-            Book has no ISBN? Enter manually →
-          </button>
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              disabled={!isScannerUnlocked}
+              onClick={() => {
+                setMetadataSource("none");
+                setVerificationStatus("pending_verification");
+                setEntry(
+                  applySessionDefaults(
+                    createEmptyExcelBookEntry(accessionNumber.trim(), settings.default_timezone),
+                    settings,
+                    sessionDefaults
+                  )
+                );
+                setNotFoundState({
+                  rawBarcode: "",
+                  detectedFormat: "UNKNOWN",
+                  isIsbn: false,
+                  lookupStatus: "non_isbn_unmapped",
+                  providerStatuses: [],
+                  warnings: [
+                    "No barcode scanned. Capture front/back covers to extract details and search online.",
+                  ],
+                  autoOpenPhotoFallback: true,
+                });
+                setShowForm(true);
+              }}
+              className="text-xs font-semibold text-[#065F46] hover:underline disabled:opacity-40 cursor-pointer"
+            >
+              Scan Book Photos →
+            </button>
+            <button
+              type="button"
+              disabled={!isScannerUnlocked}
+              onClick={() => {
+                setNotFoundState(null);
+                setMetadataSource("manual");
+                setVerificationStatus("pending_verification");
+                setEntry(
+                  applySessionDefaults(
+                    createEmptyExcelBookEntry(accessionNumber.trim(), settings.default_timezone),
+                    settings,
+                    sessionDefaults
+                  )
+                );
+                setShowForm(true);
+              }}
+              className="text-xs font-medium text-[#64748B] hover:text-[#065F46] hover:underline disabled:opacity-40 cursor-pointer"
+            >
+              Enter manually →
+            </button>
+          </div>
         </div>
 
         <ScannerModeSelector
@@ -1024,13 +1247,48 @@ export function ScanBookWorkspace({
           <div className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-[#065F46]">
             <Loader2 className="h-4 w-4 animate-spin" />
             <span>
-              Looking up ISBN in local catalogue, ISBN cache, Google Books &amp; Open Library...
+              Running Multi-Source Discovery Engine (Local DB, Google Books, Open Library, Google
+              Search &amp; AI Research)...
             </span>
           </div>
         )}
       </div>
 
-      {/* Step 3: Book Not Found Panel (if applicable) */}
+      {/* Real-Time Provider Progress Tracker */}
+      {discoveryStages.length > 0 && (
+        <DiscoveryProgressPanel
+          accessionNumber={accessionNumber.trim()}
+          rawBarcode={rawScannedBarcode}
+          isRunning={lookupLoading}
+          stages={discoveryStages}
+          sourceReferences={sourceReferences}
+          operatingMode={settings.ai_mode ?? "free"}
+          onStopSearch={handleStopDiscovery}
+          onRetryFailedSources={() => {
+            if (rawScannedBarcode) {
+              void handleBarcodeCaptured(rawScannedBarcode, detectedFormat ?? undefined);
+            }
+          }}
+          onScanBookPhotos={() => {
+            setShowForm(true);
+            setNotFoundState((prev) => ({
+              rawBarcode: prev?.rawBarcode ?? rawScannedBarcode ?? "",
+              detectedFormat: prev?.detectedFormat ?? detectedFormat ?? "UNKNOWN",
+              isIsbn: prev?.isIsbn ?? false,
+              lookupStatus: prev?.lookupStatus ?? "not_found",
+              providerStatuses: prev?.providerStatuses ?? [],
+              warnings: prev?.warnings ?? [],
+              autoOpenPhotoFallback: true,
+            }));
+          }}
+          onManualEntry={() => {
+            setNotFoundState(null);
+            setShowForm(true);
+          }}
+        />
+      )}
+
+      {/* Step 3: Book Not Found & Automatic Photo Fallback Panel (if applicable) */}
       {notFoundState && (
         <BookNotFoundPanel
           accessionNumber={accessionNumber.trim()}
@@ -1040,10 +1298,12 @@ export function ScanBookWorkspace({
           lookupStatus={notFoundState.lookupStatus}
           providerStatuses={notFoundState.providerStatuses}
           warnings={notFoundState.warnings}
+          autoOpenPhotoFallback={notFoundState.autoOpenPhotoFallback}
           onRetrySearch={() =>
             void handleBarcodeCaptured(notFoundState.rawBarcode, notFoundState.detectedFormat)
           }
           onApplyOcrExtraction={handleApplyOcrExtraction}
+          onSelectOnlineCandidate={handleSelectOnlineCandidate}
           onSelectResult={(meta, shouldLink) =>
             populateFromMetadata(meta, {
               scannedBarcode: notFoundState.rawBarcode,
@@ -1086,6 +1346,8 @@ export function ScanBookWorkspace({
               setFormErrors((prev) => ({ ...prev, [field]: undefined }));
             }}
             fieldSources={fieldSources}
+            fieldProvenance={fieldProvenance}
+            sourceReferences={sourceReferences}
             conflicts={conflicts}
             lowConfidenceFields={lowConfidenceFields}
             extraAuthors={extraAuthors}

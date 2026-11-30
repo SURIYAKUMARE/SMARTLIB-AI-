@@ -1,0 +1,1078 @@
+import type { SupabaseClient } from "@supabase/supabase-js";
+import type {
+  BookLookupResponse,
+  DiscoverySessionSnapshot,
+  DiscoveryStageKey,
+  DiscoveryStageStatus,
+  LookupStatus,
+  MetadataSource,
+  NormalizedBookMetadata,
+  ProviderRunState,
+  ProviderStatus,
+  SecondarySearchCandidate,
+  SourceReference,
+} from "@/types";
+import {
+  canUseProviderWithinBudget,
+  getLibraryAiPolicy,
+  getServerAiConfig,
+  logProviderUsage,
+} from "@/lib/ai/config";
+import { lookupBookByBarcode, searchBooksByText } from "@/services/bookLookupService";
+import { lookupGoogleBooksByIsbn, searchGoogleBooks } from "@/services/googleBooksService";
+import { lookupOpenLibraryByIsbn, searchOpenLibrary } from "@/services/openLibraryService";
+import { lookupInternetArchiveByIsbn } from "@/services/internetArchiveService";
+import {
+  lookupCrossrefByIsbn,
+  lookupLibraryOfCongressByIsbn,
+} from "@/services/libraryCatalogService";
+import { searchBooksWithGoogleSearch } from "@/services/googleSearchService";
+import { researchBookWithGemini } from "@/services/geminiResearchService";
+import { researchBookWithOpenAI } from "@/services/openAIResearchService";
+import {
+  generateBarcodeSearchQueries,
+  generateSecondaryBookQueries,
+} from "@/services/searchQueryGenerator";
+import {
+  aggregateDiscoveryMetadata,
+  type ProvenanceCandidate,
+} from "@/services/metadataMergeService";
+import {
+  evaluateEditionMatch,
+  verifyBarcodeCandidate,
+  type CapturedBookReference,
+} from "@/services/metadataVerifier";
+
+interface DiscoveryTrackerRecord {
+  snapshot: DiscoverySessionSnapshot;
+  abortController: AbortController;
+}
+
+const discoverySessions = new Map<string, DiscoveryTrackerRecord>();
+const MAX_TRACKED_SESSIONS = 200;
+
+function defaultStages(): DiscoveryStageStatus[] {
+  return [
+    { key: "local_db", label: "Local Database", activeLabel: "Searching", state: "waiting" },
+    { key: "google_books", label: "Google Books", activeLabel: "Searching", state: "waiting" },
+    { key: "open_library", label: "Open Library", activeLabel: "Searching", state: "waiting" },
+    { key: "google_search", label: "Google Search", activeLabel: "Searching", state: "waiting" },
+    { key: "gemini_research", label: "Gemini AI", activeLabel: "Researching", state: "waiting" },
+    { key: "openai_research", label: "OpenAI", activeLabel: "Researching", state: "waiting" },
+    {
+      key: "book_photo_scanner",
+      label: "Book Photo Scanner",
+      activeLabel: "Waiting for images",
+      state: "waiting",
+    },
+    { key: "ocr", label: "OCR", activeLabel: "Extracting information", state: "waiting" },
+    {
+      key: "secondary_search",
+      label: "Secondary Google Search",
+      activeLabel: "Researching",
+      state: "waiting",
+    },
+    {
+      key: "metadata_verification",
+      label: "Metadata Verification",
+      activeLabel: "Processing",
+      state: "waiting",
+    },
+    { key: "ready", label: "Book Details Ready", activeLabel: "Ready", state: "waiting" },
+  ];
+}
+
+function pruneOldSessions(): void {
+  if (discoverySessions.size < MAX_TRACKED_SESSIONS) return;
+  const oldest = discoverySessions.keys().next().value;
+  if (oldest) discoverySessions.delete(oldest);
+}
+
+export function createDiscoverySession(
+  discoveryId: string,
+  barcode: string
+): DiscoveryTrackerRecord {
+  pruneOldSessions();
+  const record: DiscoveryTrackerRecord = {
+    abortController: new AbortController(),
+    snapshot: {
+      discoveryId,
+      barcode,
+      status: "running",
+      stages: defaultStages(),
+      updatedAt: new Date().toISOString(),
+    },
+  };
+  discoverySessions.set(discoveryId, record);
+  return record;
+}
+
+export function getDiscoverySession(discoveryId: string): DiscoverySessionSnapshot | null {
+  return discoverySessions.get(discoveryId)?.snapshot ?? null;
+}
+
+export function cancelDiscoverySession(discoveryId: string): boolean {
+  const rec = discoverySessions.get(discoveryId);
+  if (!rec) return false;
+  rec.abortController.abort();
+  rec.snapshot.status = "cancelled";
+  rec.snapshot.updatedAt = new Date().toISOString();
+  return true;
+}
+
+function setStageState(
+  stages: DiscoveryStageStatus[],
+  key: DiscoveryStageKey,
+  state: ProviderRunState,
+  message?: string,
+  sourceUrl?: string
+): DiscoveryStageStatus[] {
+  const now = new Date().toISOString();
+  return stages.map((st) => {
+    if (st.key !== key) return st;
+    return {
+      ...st,
+      state,
+      message: message ?? st.message,
+      sourceUrl: sourceUrl ?? st.sourceUrl,
+      startedAt: state === "searching" ? st.startedAt ?? now : st.startedAt,
+      completedAt: state !== "searching" && state !== "waiting" ? now : st.completedAt,
+    };
+  });
+}
+
+function computeMissingFields(meta: NormalizedBookMetadata | null): string[] {
+  if (!meta) return ["Title", "Authors", "Publisher Name", "Publisher Year", "Page"];
+  const missing: string[] = [];
+  if (!meta.title?.trim()) missing.push("Title");
+  if (!meta.authors || meta.authors.length === 0) missing.push("Authors");
+  if (!meta.publisher_name?.trim()) missing.push("Publisher Name");
+  if (!meta.publisher_year?.trim()) missing.push("Publisher Year");
+  if (!meta.page_count) missing.push("Page");
+  return missing;
+}
+
+function toProviderStatusValue(
+  state: ProviderRunState
+): ProviderStatus["status"] {
+  if (state === "found" || state === "partial_match") return "found";
+  if (state === "api_error") return "network_error";
+  if (state === "skipped" || state === "unavailable" || state === "waiting") return "skipped";
+  return "not_found";
+}
+
+export type DiscoveryProgressCallback = (snapshot: DiscoverySessionSnapshot) => void;
+
+/**
+ * Unified Intelligent Multi-Source Book Discovery Engine (Levels 1 → 5).
+ */
+export async function discoverBookPipeline(options: {
+  rawBarcode: string;
+  hintedFormat?: string | null;
+  supabase?: SupabaseClient | null;
+  actorId?: string | null;
+  discoveryId?: string;
+  signal?: AbortSignal;
+  onProgress?: DiscoveryProgressCallback;
+}): Promise<BookLookupResponse> {
+  const discoveryId =
+    options.discoveryId ?? `disc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const tracker = createDiscoverySession(discoveryId, options.rawBarcode.trim());
+  const externalSignal = options.signal;
+  if (externalSignal) {
+    if (externalSignal.aborted) tracker.abortController.abort();
+    externalSignal.addEventListener("abort", () => tracker.abortController.abort(), {
+      once: true,
+    });
+  }
+  const sig = tracker.abortController.signal;
+
+  const emit = (
+    key: DiscoveryStageKey,
+    state: ProviderRunState,
+    message?: string,
+    sourceUrl?: string
+  ) => {
+    tracker.snapshot.stages = setStageState(
+      tracker.snapshot.stages,
+      key,
+      state,
+      message,
+      sourceUrl
+    );
+    tracker.snapshot.updatedAt = new Date().toISOString();
+    options.onProgress?.({ ...tracker.snapshot, stages: [...tracker.snapshot.stages] });
+  };
+
+  const cfg = getServerAiConfig();
+  const policy = await getLibraryAiPolicy(options.supabase);
+  const warnings: string[] = [];
+  const providerStatuses: ProviderStatus[] = [];
+  const candidates: ProvenanceCandidate[] = [];
+
+  // =========================================================================
+  // LEVEL 1: Local Database (`barcode_mappings`, `books`, `isbn_cache`)
+  // =========================================================================
+  emit("local_db", "searching", "Checking verified books, barcode mappings & ISBN cache...");
+  const level1 = await lookupBookByBarcode(options.rawBarcode, {
+    hintedFormat: options.hintedFormat,
+    supabase: options.supabase,
+    skipExternal: true,
+  });
+
+  if (level1.found && level1.metadata) {
+    const isComplete = level1.missingFields.length === 0;
+    const isVerifiedLocal =
+      level1.source === "local_db" || level1.source === "excel_import";
+    candidates.push({
+      metadata: level1.metadata,
+      evidence:
+        level1.source === "local_db"
+          ? "Verified local library catalogue record"
+          : "Cached ISBN metadata record",
+      isVerifiedSource: isVerifiedLocal,
+    });
+
+    emit(
+      "local_db",
+      isComplete ? "found" : "partial_match",
+      isVerifiedLocal ? "Matched verified record in local database" : "Matched local ISBN cache"
+    );
+
+    if (isVerifiedLocal || isComplete) {
+      for (const skipKey of [
+        "google_books",
+        "open_library",
+        "google_search",
+        "gemini_research",
+        "openai_research",
+        "book_photo_scanner",
+        "ocr",
+        "secondary_search",
+      ] as DiscoveryStageKey[]) {
+        emit(skipKey, "skipped", "Resolved in Level 1 local database");
+      }
+      emit("metadata_verification", "found", "Verified locally without external API calls");
+      emit("ready", "found", "Book details populated from local database");
+
+      const agg = aggregateDiscoveryMetadata(candidates);
+      const response: BookLookupResponse = {
+        ...level1,
+        metadata: agg.metadata ?? level1.metadata,
+        stages: tracker.snapshot.stages,
+        discoveryId,
+        discoveryMethod: level1.source,
+        requiresPhotoFallback: false,
+        sourceReferences: agg.sourceReferences,
+        operatingMode: policy.mode,
+      };
+      tracker.snapshot.status = "completed";
+      tracker.snapshot.result = response;
+      return response;
+    }
+  } else {
+    emit("local_db", "not_found", "No local catalogue record for scanned barcode");
+  }
+
+  // Handle Invalid Checksum or Unmapped Non-ISBN safely -> immediate Photo Capture Fallback
+  if (
+    level1.lookupStatus === "invalid_checksum" ||
+    level1.lookupStatus === "non_isbn_unmapped"
+  ) {
+    for (const skipKey of [
+      "google_books",
+      "open_library",
+      "google_search",
+      "gemini_research",
+      "openai_research",
+    ] as DiscoveryStageKey[]) {
+      emit(
+        skipKey,
+        "skipped",
+        level1.lookupStatus === "invalid_checksum"
+          ? "Invalid ISBN checksum (original barcode preserved)"
+          : "Non-ISBN barcode; use photo capture or title search"
+      );
+    }
+    emit(
+      "book_photo_scanner",
+      "searching",
+      "Book details could not be identified using the barcode. Please capture the front and back covers."
+    );
+    emit("ready", "not_found", "Awaiting photo capture or manual review");
+
+    const fallbackMsg =
+      "Book details could not be identified using the barcode. Please capture the front and back covers.";
+    const resp: BookLookupResponse = {
+      ...level1,
+      warnings: Array.from(new Set([...(level1.warnings ?? []), fallbackMsg])),
+      stages: tracker.snapshot.stages,
+      discoveryId,
+      discoveryMethod: "photo_fallback_required",
+      requiresPhotoFallback: true,
+      sourceReferences: [],
+      operatingMode: policy.mode,
+    };
+    tracker.snapshot.status = "needs_photos";
+    tracker.snapshot.result = resp;
+    return resp;
+  }
+
+  const isbn13 = level1.isbn13!;
+  const isbn10 = level1.isbn10;
+
+  // =========================================================================
+  // LEVEL 2: Google Books & Open Library (+ free IA/LoC/Crossref enrichment)
+  // =========================================================================
+  if (!sig.aborted) {
+    emit("google_books", "searching", `Querying Google Books (${isbn13})...`);
+    emit("open_library", "searching", `Querying Open Library (${isbn13})...`);
+
+    const [gbRes, olRes, iaRes, locRes, crRes] = await Promise.all([
+      lookupGoogleBooksByIsbn(isbn13, isbn10),
+      lookupOpenLibraryByIsbn(isbn13, isbn10),
+      lookupInternetArchiveByIsbn(isbn13, isbn10),
+      lookupLibraryOfCongressByIsbn(isbn13, isbn10),
+      lookupCrossrefByIsbn(isbn13, isbn10),
+    ]);
+
+    void logProviderUsage({
+      provider: "google_books",
+      mode: policy.mode,
+      operation: "isbn_lookup",
+      querySummary: isbn13,
+      status: gbRes.status,
+      billable: false,
+      actorId: options.actorId,
+      supabase: options.supabase,
+    });
+    void logProviderUsage({
+      provider: "open_library",
+      mode: policy.mode,
+      operation: "isbn_lookup",
+      querySummary: isbn13,
+      status: olRes.status,
+      billable: false,
+      actorId: options.actorId,
+      supabase: options.supabase,
+    });
+
+    if (gbRes.found && gbRes.metadata) {
+      const check = verifyBarcodeCandidate(gbRes.metadata, isbn13, isbn10);
+      if (check.accepted) {
+        candidates.push({
+          metadata: gbRes.metadata,
+          sourceUrl: `https://books.google.com/books?vid=ISBN${isbn13}`,
+          evidence: `Matched Google Books ISBN ${isbn13}`,
+        });
+        const miss = computeMissingFields(gbRes.metadata);
+        emit(
+          "google_books",
+          miss.length > 0 ? "partial_match" : "found",
+          miss.length > 0 ? `Found with missing: ${miss.join(", ")}` : "Found exact edition"
+        );
+      } else {
+        emit("google_books", "not_found", check.reason);
+      }
+    } else if (
+      gbRes.status === "auth_error" ||
+      gbRes.status === "quota_exceeded" ||
+      gbRes.status === "network_error"
+    ) {
+      emit("google_books", "api_error", gbRes.error);
+      if (gbRes.error) warnings.push(gbRes.error);
+    } else {
+      emit("google_books", "not_found", "No exact ISBN match in Google Books");
+    }
+
+    providerStatuses.push({
+      provider: "google_books",
+      label: "Google Books",
+      status: gbRes.status,
+      message: gbRes.error,
+    });
+
+    if (olRes.found && olRes.metadata) {
+      const check = verifyBarcodeCandidate(olRes.metadata, isbn13, isbn10);
+      if (check.accepted) {
+        candidates.push({
+          metadata: olRes.metadata,
+          sourceUrl: `https://openlibrary.org/isbn/${isbn13}`,
+          evidence: `Matched Open Library edition/author endpoint for ${isbn13}`,
+          isVerifiedSource: true,
+        });
+        const miss = computeMissingFields(olRes.metadata);
+        emit(
+          "open_library",
+          miss.length > 0 ? "partial_match" : "found",
+          miss.length > 0 ? `Found with missing: ${miss.join(", ")}` : "Found exact edition"
+        );
+      } else {
+        emit("open_library", "not_found", check.reason);
+      }
+    } else if (olRes.status === "quota_exceeded" || olRes.status === "network_error") {
+      emit("open_library", "api_error", olRes.error);
+      if (olRes.error) warnings.push(olRes.error);
+    } else {
+      emit("open_library", "not_found", "No exact ISBN match in Open Library");
+    }
+
+    providerStatuses.push({
+      provider: "open_library",
+      label: "Open Library",
+      status: olRes.status,
+      message: olRes.error,
+    });
+
+    if (locRes.found && locRes.metadata && verifyBarcodeCandidate(locRes.metadata, isbn13, isbn10).accepted) {
+      candidates.push({
+        metadata: locRes.metadata,
+        sourceUrl: `https://www.loc.gov/books/?q=${isbn13}`,
+        evidence: "Library of Congress catalogue record",
+        isVerifiedSource: true,
+      });
+    }
+    if (crRes.found && crRes.metadata && verifyBarcodeCandidate(crRes.metadata, isbn13, isbn10).accepted) {
+      candidates.push({
+        metadata: crRes.metadata,
+        sourceUrl: `https://api.crossref.org/works?filter=isbn:${isbn13}`,
+        evidence: "Crossref publisher metadata",
+      });
+    }
+    if (iaRes.found && iaRes.metadata && verifyBarcodeCandidate(iaRes.metadata, isbn13, isbn10).accepted) {
+      candidates.push({
+        metadata: iaRes.metadata,
+        sourceUrl: `https://archive.org/search?query=isbn:${isbn13}`,
+        evidence: "Internet Archive catalogue metadata",
+      });
+    }
+  }
+
+  let currentAgg = aggregateDiscoveryMetadata(candidates);
+  let missingAfterL2 = computeMissingFields(currentAgg.metadata);
+  const level2Strong =
+    Boolean(currentAgg.metadata?.title) &&
+    (currentAgg.metadata?.authors?.length ?? 0) > 0 &&
+    Boolean(currentAgg.metadata?.publisher_name) &&
+    Boolean(currentAgg.metadata?.publisher_year);
+
+  // =========================================================================
+  // LEVEL 3: Google Web Search (Custom Search JSON API if configured)
+  // =========================================================================
+  if (!sig.aborted && !level2Strong) {
+    const queryPack = generateBarcodeSearchQueries(options.rawBarcode, isbn13, isbn10);
+    const budget = await canUseProviderWithinBudget({
+      provider: "google_search",
+      billable: true,
+      policy,
+      supabase: options.supabase,
+    });
+
+    if (!cfg.enableGoogleSearch) {
+      emit("google_search", "skipped", "Disabled via ENABLE_GOOGLE_SEARCH=false");
+      providerStatuses.push({
+        provider: "google_search",
+        label: "Google Web Search",
+        status: "skipped",
+        message: "Disabled via configuration",
+      });
+    } else if (!(cfg.googleSearchApiKey && cfg.googleSearchEngineId)) {
+      emit(
+        "google_search",
+        "unavailable",
+        "Custom Search API not configured; adapting to Gemini Search Grounding"
+      );
+      providerStatuses.push({
+        provider: "google_search",
+        label: "Google Web Search",
+        status: "skipped",
+        message: "GOOGLE_SEARCH_API_KEY / ENGINE_ID unavailable; using Gemini grounding if configured",
+      });
+    } else if (!budget.allowed) {
+      emit("google_search", "skipped", budget.reason);
+      providerStatuses.push({
+        provider: "google_search",
+        label: "Google Web Search",
+        status: "skipped",
+        message: budget.reason,
+      });
+    } else {
+      emit("google_search", "searching", "Searching publisher, catalogue & distributor pages...");
+      const t0 = Date.now();
+      const gsRes = await searchBooksWithGoogleSearch({
+        queries: queryPack.queries,
+        queriedIsbn13: isbn13,
+        queriedIsbn10: isbn10,
+        signal: sig,
+      });
+
+      void logProviderUsage({
+        provider: "google_search",
+        mode: policy.mode,
+        operation: "web_search",
+        querySummary: isbn13,
+        status: gsRes.status,
+        billable: true,
+        responseTimeMs: Date.now() - t0,
+        actorId: options.actorId,
+        supabase: options.supabase,
+      });
+
+      if ((gsRes.status === "found" || gsRes.status === "partial_match") && gsRes.metadata) {
+        candidates.push({
+          metadata: gsRes.metadata,
+          sourceUrl: gsRes.sourceReferences[0]?.url,
+          evidence: gsRes.sourceReferences[0]?.snippet ?? "Google Web Search listing",
+        });
+      }
+      emit("google_search", gsRes.status, gsRes.error, gsRes.sourceReferences[0]?.url);
+      if (gsRes.error && gsRes.status === "api_error") warnings.push(gsRes.error);
+      providerStatuses.push({
+        provider: "google_search",
+        label: "Google Web Search",
+        status: toProviderStatusValue(gsRes.status),
+        message: gsRes.error,
+      });
+    }
+  } else if (level2Strong) {
+    emit("google_search", "skipped", "Complete verified metadata found in Level 2");
+  }
+
+  currentAgg = aggregateDiscoveryMetadata(candidates);
+  missingAfterL2 = computeMissingFields(currentAgg.metadata);
+  const level3Strong =
+    missingAfterL2.length === 0 &&
+    Boolean(currentAgg.metadata?.title) &&
+    (currentAgg.metadata?.authors?.length ?? 0) > 0 &&
+    Boolean(currentAgg.metadata?.publisher_name);
+
+  // =========================================================================
+  // LEVEL 4: Gemini AI Research with Google Search Grounding
+  // =========================================================================
+  if (!sig.aborted && !level3Strong) {
+    const budget = await canUseProviderWithinBudget({
+      provider: "gemini_research",
+      billable: false,
+      policy,
+      supabase: options.supabase,
+    });
+
+    if (!cfg.enableGeminiSearch) {
+      emit("gemini_research", "skipped", "Disabled via ENABLE_GEMINI_SEARCH=false");
+    } else if (!cfg.geminiApiKey) {
+      emit("gemini_research", "unavailable", "GEMINI_API_KEY not configured");
+      providerStatuses.push({
+        provider: "gemini_research",
+        label: "Gemini AI Research",
+        status: "skipped",
+        message: "GEMINI_API_KEY not configured",
+      });
+    } else if (!budget.allowed) {
+      emit("gemini_research", "skipped", budget.reason);
+    } else {
+      emit("gemini_research", "searching", `Researching ISBN ${isbn13} via Gemini grounding...`);
+      const t0 = Date.now();
+      const queryPack = generateBarcodeSearchQueries(options.rawBarcode, isbn13, isbn10);
+      const gemRes = await researchBookWithGemini({
+        rawBarcode: options.rawBarcode,
+        isbn13,
+        isbn10,
+        knownTitle: currentAgg.metadata?.title,
+        knownAuthor: currentAgg.metadata?.authors?.[0],
+        knownPublisher: currentAgg.metadata?.publisher_name,
+        knownEdition: currentAgg.metadata?.edition,
+        missingFields: missingAfterL2,
+        queries: queryPack.queries,
+        signal: sig,
+      });
+
+      void logProviderUsage({
+        provider: "gemini_research",
+        mode: policy.mode,
+        operation: "grounded_research",
+        querySummary: isbn13,
+        status: gemRes.status,
+        billable: false,
+        responseTimeMs: Date.now() - t0,
+        actorId: options.actorId,
+        supabase: options.supabase,
+      });
+
+      if ((gemRes.status === "found" || gemRes.status === "partial_match") && gemRes.metadata) {
+        candidates.push({
+          metadata: gemRes.metadata,
+          sourceUrl: gemRes.sourceReferences[0]?.url,
+          evidence: gemRes.metadata.description ?? "Gemini Google Search grounding",
+        });
+      }
+      emit("gemini_research", gemRes.status, gemRes.error, gemRes.sourceReferences[0]?.url);
+      if (gemRes.error && gemRes.status === "api_error") warnings.push(gemRes.error);
+      providerStatuses.push({
+        provider: "gemini_research",
+        label: "Gemini AI Research",
+        status: toProviderStatusValue(gemRes.status),
+        message: gemRes.error,
+      });
+    }
+  } else if (level3Strong) {
+    emit("gemini_research", "skipped", "Complete metadata already retrieved");
+  }
+
+  currentAgg = aggregateDiscoveryMetadata(candidates);
+  missingAfterL2 = computeMissingFields(currentAgg.metadata);
+  const level4Strong =
+    Boolean(currentAgg.metadata?.title) &&
+    (currentAgg.metadata?.authors?.length ?? 0) > 0 &&
+    Boolean(currentAgg.metadata?.publisher_name);
+
+  // =========================================================================
+  // LEVEL 5: OpenAI Web Search Research (Advanced AI Mode Only)
+  // =========================================================================
+  if (!sig.aborted && !level4Strong) {
+    const budget = await canUseProviderWithinBudget({
+      provider: "openai_research",
+      billable: true,
+      policy,
+      supabase: options.supabase,
+    });
+
+    if (!cfg.enableOpenaiSearch) {
+      emit("openai_research", "skipped", "Disabled via ENABLE_OPENAI_SEARCH=false");
+    } else if (!cfg.openaiApiKey) {
+      emit("openai_research", "unavailable", "OPENAI_API_KEY not configured");
+    } else if (!budget.allowed) {
+      emit("openai_research", "skipped", budget.reason);
+    } else {
+      emit("openai_research", "searching", "Researching via OpenAI Responses web_search...");
+      const t0 = Date.now();
+      const queryPack = generateBarcodeSearchQueries(options.rawBarcode, isbn13, isbn10);
+      const oaiRes = await researchBookWithOpenAI({
+        rawBarcode: options.rawBarcode,
+        isbn13,
+        isbn10,
+        knownTitle: currentAgg.metadata?.title,
+        knownAuthor: currentAgg.metadata?.authors?.[0],
+        knownPublisher: currentAgg.metadata?.publisher_name,
+        knownEdition: currentAgg.metadata?.edition,
+        missingFields: missingAfterL2,
+        queries: queryPack.queries,
+        signal: sig,
+      });
+
+      void logProviderUsage({
+        provider: "openai_research",
+        mode: policy.mode,
+        operation: "web_search_research",
+        querySummary: isbn13,
+        status: oaiRes.status,
+        billable: true,
+        responseTimeMs: Date.now() - t0,
+        actorId: options.actorId,
+        supabase: options.supabase,
+      });
+
+      if ((oaiRes.status === "found" || oaiRes.status === "partial_match") && oaiRes.metadata) {
+        candidates.push({
+          metadata: oaiRes.metadata,
+          sourceUrl: oaiRes.sourceReferences[0]?.url,
+          evidence: oaiRes.metadata.description ?? "OpenAI Responses web_search",
+        });
+      }
+      emit("openai_research", oaiRes.status, oaiRes.error, oaiRes.sourceReferences[0]?.url);
+      if (oaiRes.error && oaiRes.status === "api_error") warnings.push(oaiRes.error);
+      providerStatuses.push({
+        provider: "openai_research",
+        label: "OpenAI Research",
+        status: toProviderStatusValue(oaiRes.status),
+        message: oaiRes.error,
+      });
+    }
+  } else if (level4Strong) {
+    emit("openai_research", "skipped", "Complete metadata already retrieved");
+  }
+
+  // =========================================================================
+  // Finalize Aggregation, Verification & Photo Capture Trigger
+  // =========================================================================
+  emit("metadata_verification", "searching", "Aggregating provenance and verifying fields...");
+  const finalAgg = aggregateDiscoveryMetadata(candidates);
+  const finalMeta = finalAgg.metadata;
+  const finalMissing = computeMissingFields(finalMeta);
+
+  if (sig.aborted) {
+    tracker.snapshot.status = "cancelled";
+    emit("metadata_verification", "skipped", "Search stopped by librarian");
+    emit("ready", "skipped", "Cancelled");
+    return {
+      found: false,
+      lookupStatus: "not_found",
+      barcode: options.rawBarcode,
+      rawBarcode: options.rawBarcode.trim(),
+      detectedFormat: level1.detectedFormat,
+      isIsbn: true,
+      checksumValid: true,
+      isbn13,
+      isbn10,
+      source: "none",
+      matchedBookId: null,
+      existingCopiesCount: 0,
+      metadata: finalMeta,
+      providerStatuses,
+      stages: tracker.snapshot.stages,
+      discoveryId,
+      discoveryMethod: "cancelled",
+      requiresPhotoFallback: !finalMeta?.title,
+      sourceReferences: finalAgg.sourceReferences,
+      operatingMode: policy.mode,
+      missingFields: finalMissing,
+      warnings: [...warnings, "Discovery stopped before all providers finished."],
+    };
+  }
+
+  if (!finalMeta || !finalMeta.title?.trim()) {
+    emit(
+      "book_photo_scanner",
+      "searching",
+      "Book details could not be identified using the barcode. Please capture the front and back covers."
+    );
+    emit("metadata_verification", "not_found", "No verifiable online records found");
+    emit("ready", "not_found", "Capture front & back cover photos or enter manually");
+
+    let failureStatus: LookupStatus = "not_found";
+    if (providerStatuses.some((p) => p.status === "quota_exceeded")) {
+      failureStatus = "api_quota_exceeded";
+    } else if (providerStatuses.some((p) => p.status === "auth_error")) {
+      failureStatus = "api_auth_error";
+    } else if (
+      providerStatuses.length > 0 &&
+      providerStatuses.every((p) => p.status === "network_error")
+    ) {
+      failureStatus = "network_error";
+    }
+
+    const fallbackMsg =
+      "Book details could not be identified using the barcode. Please capture the front and back covers.";
+    const res: BookLookupResponse = {
+      found: false,
+      lookupStatus: failureStatus,
+      barcode: options.rawBarcode,
+      rawBarcode: options.rawBarcode.trim(),
+      detectedFormat: level1.detectedFormat,
+      isIsbn: true,
+      checksumValid: true,
+      isbn13,
+      isbn10,
+      source: "none",
+      matchedBookId: null,
+      existingCopiesCount: 0,
+      metadata: null,
+      providerStatuses,
+      stages: tracker.snapshot.stages,
+      discoveryId,
+      discoveryMethod: "photo_fallback_required",
+      requiresPhotoFallback: true,
+      sourceReferences: finalAgg.sourceReferences,
+      operatingMode: policy.mode,
+      missingFields: finalMissing,
+      warnings: Array.from(new Set([...warnings, fallbackMsg])),
+    };
+    tracker.snapshot.status = "needs_photos";
+    tracker.snapshot.result = res;
+    return res;
+  }
+
+  const finalSource: MetadataSource =
+    candidates.length > 1 ? "merged" : finalMeta.metadata_source;
+  const isIncomplete = finalMissing.length >= 3;
+
+  emit(
+    "metadata_verification",
+    finalMeta.conflicts.length > 0 || isIncomplete ? "partial_match" : "found",
+    finalMeta.conflicts.length > 0
+      ? `${finalMeta.conflicts.length} conflicting field(s) highlighted for review`
+      : "Verified bibliographic record ready"
+  );
+  if (isIncomplete) {
+    emit(
+      "book_photo_scanner",
+      "searching",
+      "Optional: capture book cover/copyright photos to fill remaining fields."
+    );
+  } else {
+    emit("book_photo_scanner", "skipped", "Barcode discovery succeeded");
+  }
+  emit("ready", "found", "Book details ready for verification & save");
+
+  const finalRes: BookLookupResponse = {
+    found: true,
+    lookupStatus: isIncomplete ? "incomplete_metadata" : "found",
+    barcode: options.rawBarcode,
+    rawBarcode: options.rawBarcode.trim(),
+    detectedFormat: level1.detectedFormat,
+    isIsbn: true,
+    checksumValid: true,
+    isbn13,
+    isbn10,
+    source: finalSource,
+    matchedBookId: level1.matchedBookId ?? null,
+    existingCopiesCount: level1.existingCopiesCount ?? 0,
+    metadata: finalMeta,
+    providerStatuses,
+    stages: tracker.snapshot.stages,
+    discoveryId,
+    discoveryMethod:
+      candidates.length > 1 ? "multi_source_pipeline" : finalMeta.metadata_source,
+    requiresPhotoFallback: isIncomplete,
+    sourceReferences: finalAgg.sourceReferences,
+    operatingMode: policy.mode,
+    missingFields: finalMissing,
+    warnings,
+  };
+
+  tracker.snapshot.status = "completed";
+  tracker.snapshot.result = finalRes;
+  return finalRes;
+}
+
+/**
+ * Mandatory Secondary Online Search executed automatically after cover/title-page photo extraction.
+ * Compares online candidates strictly against the captured physical book details to avoid wrong editions.
+ */
+export async function searchOnlineAfterPhotoCapture(options: {
+  captured: CapturedBookReference;
+  supabase?: SupabaseClient | null;
+  actorId?: string | null;
+  signal?: AbortSignal;
+}): Promise<{
+  queriesExecuted: string[];
+  candidates: SecondarySearchCandidate[];
+  providerStatuses: ProviderStatus[];
+  warnings: string[];
+  operatingMode: "free" | "advanced_ai";
+}> {
+  const cfg = getServerAiConfig();
+  const policy = await getLibraryAiPolicy(options.supabase);
+  const queries = generateSecondaryBookQueries({
+    title: options.captured.title,
+    author: options.captured.authors?.[0],
+    publisher: options.captured.publisher,
+    edition: options.captured.edition,
+    year: options.captured.year,
+    isbn: options.captured.isbn13,
+  });
+
+  const providerStatuses: ProviderStatus[] = [];
+  const warnings: string[] = [];
+  const rawMatches: Array<{ meta: NormalizedBookMetadata; bookId?: string; url?: string }> = [];
+
+  if (queries.length === 0) {
+    return {
+      queriesExecuted: [],
+      candidates: [],
+      providerStatuses: [],
+      warnings: ["No searchable title, author, or ISBN extracted from images yet."],
+      operatingMode: policy.mode,
+    };
+  }
+
+  // Primary free searches across Local DB + Google Books + Open Library + IA/Crossref
+  const primaryQuery =
+    options.captured.isbn13?.trim() ||
+    [options.captured.title, options.captured.authors?.[0]].filter(Boolean).join(" ") ||
+    queries[0];
+
+  const [catalogueRes, extraGb, extraOl] = await Promise.all([
+    searchBooksByText(
+      primaryQuery,
+      options.captured.isbn13 ? "isbn" : "title",
+      options.supabase,
+      {
+        edition: options.captured.edition ?? undefined,
+        publisher: options.captured.publisher ?? undefined,
+      }
+    ),
+    queries[1] ? searchGoogleBooks(queries[1], "general") : Promise.resolve({ results: [] }),
+    queries[1] ? searchOpenLibrary(queries[1], "general") : Promise.resolve({ results: [] }),
+  ]);
+
+  for (const loc of catalogueRes.localResults) {
+    rawMatches.push({ meta: loc, bookId: loc.bookId });
+  }
+  for (const ext of [
+    ...catalogueRes.externalResults,
+    ...extraGb.results,
+    ...extraOl.results,
+  ]) {
+    rawMatches.push({
+      meta: ext,
+      url: ext.sourceUrls?.[0]?.url,
+    });
+  }
+  warnings.push(...catalogueRes.warnings);
+
+  providerStatuses.push({
+    provider: "google_books",
+    label: "Google Books (Secondary)",
+    status: extraGb.results.length > 0 || catalogueRes.externalResults.some((e) => e.metadata_source === "google_books") ? "found" : "not_found",
+  });
+  providerStatuses.push({
+    provider: "open_library",
+    label: "Open Library (Secondary)",
+    status: extraOl.results.length > 0 || catalogueRes.externalResults.some((e) => e.metadata_source === "open_library") ? "found" : "not_found",
+  });
+
+  // Google Web Search (Custom Search API when configured)
+  if (cfg.enableGoogleSearch && cfg.googleSearchApiKey && cfg.googleSearchEngineId) {
+    const budget = await canUseProviderWithinBudget({
+      provider: "google_search",
+      billable: true,
+      policy,
+      supabase: options.supabase,
+    });
+    if (budget.allowed) {
+      const gsRes = await searchBooksWithGoogleSearch({
+        queries: queries.slice(0, 2),
+        queriedIsbn13: options.captured.isbn13,
+        signal: options.signal,
+      });
+      void logProviderUsage({
+        provider: "google_search",
+        mode: policy.mode,
+        operation: "secondary_image_search",
+        querySummary: primaryQuery,
+        status: gsRes.status,
+        billable: true,
+        actorId: options.actorId,
+        supabase: options.supabase,
+      });
+      for (const c of gsRes.candidates) {
+        rawMatches.push({ meta: c, url: c.sourceUrls?.[0]?.url });
+      }
+      providerStatuses.push({
+        provider: "google_search",
+        label: "Google Search (Secondary)",
+        status: toProviderStatusValue(gsRes.status),
+        message: gsRes.error,
+      });
+    }
+  }
+
+  // Gemini Search Grounding (Secondary enrichment)
+  if (cfg.enableGeminiSearch && cfg.geminiApiKey) {
+    const budget = await canUseProviderWithinBudget({
+      provider: "gemini_research",
+      billable: false,
+      policy,
+      supabase: options.supabase,
+    });
+    if (budget.allowed) {
+      const gemRes = await researchBookWithGemini({
+        isbn13: options.captured.isbn13,
+        knownTitle: options.captured.title,
+        knownAuthor: options.captured.authors?.[0],
+        knownPublisher: options.captured.publisher,
+        knownEdition: options.captured.edition,
+        missingFields: ["Page Count", "Publication Year", "Publisher Place", "Subjects"],
+        queries,
+        signal: options.signal,
+      });
+      void logProviderUsage({
+        provider: "gemini_research",
+        mode: policy.mode,
+        operation: "secondary_image_search",
+        querySummary: primaryQuery,
+        status: gemRes.status,
+        billable: false,
+        actorId: options.actorId,
+        supabase: options.supabase,
+      });
+      if (gemRes.metadata) {
+        rawMatches.push({
+          meta: gemRes.metadata,
+          url: gemRes.sourceReferences[0]?.url,
+        });
+      }
+      providerStatuses.push({
+        provider: "gemini_research",
+        label: "Gemini Grounding (Secondary)",
+        status: toProviderStatusValue(gemRes.status),
+        message: gemRes.error,
+      });
+    }
+  }
+
+  // OpenAI Secondary Research (Advanced AI Mode only)
+  if (cfg.enableOpenaiSearch && cfg.openaiApiKey) {
+    const budget = await canUseProviderWithinBudget({
+      provider: "openai_research",
+      billable: true,
+      policy,
+      supabase: options.supabase,
+    });
+    if (budget.allowed) {
+      const oaiRes = await researchBookWithOpenAI({
+        isbn13: options.captured.isbn13,
+        knownTitle: options.captured.title,
+        knownAuthor: options.captured.authors?.[0],
+        knownPublisher: options.captured.publisher,
+        knownEdition: options.captured.edition,
+        missingFields: ["Page Count", "Publication Year", "Publisher Place", "Subjects"],
+        queries,
+        signal: options.signal,
+      });
+      void logProviderUsage({
+        provider: "openai_research",
+        mode: policy.mode,
+        operation: "secondary_image_search",
+        querySummary: primaryQuery,
+        status: oaiRes.status,
+        billable: true,
+        actorId: options.actorId,
+        supabase: options.supabase,
+      });
+      if (oaiRes.metadata) {
+        rawMatches.push({
+          meta: oaiRes.metadata,
+          url: oaiRes.sourceReferences[0]?.url,
+        });
+      }
+      providerStatuses.push({
+        provider: "openai_research",
+        label: "OpenAI Research (Secondary)",
+        status: toProviderStatusValue(oaiRes.status),
+        message: oaiRes.error,
+      });
+    }
+  }
+
+  // Deduplicate & score against physical captured edition
+  const seen = new Set<string>();
+  const evaluated: SecondarySearchCandidate[] = [];
+  const verdictRank = {
+    exact_edition_match: 0,
+    partial_match: 1,
+    unverified: 2,
+    edition_mismatch: 3,
+  };
+
+  for (const item of rawMatches) {
+    const key =
+      item.meta.isbn_13 ??
+      `${item.meta.title.toLowerCase()}::${item.meta.publisher_name?.toLowerCase() ?? ""}::${item.meta.metadata_source}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const scored = evaluateEditionMatch(item.meta, options.captured, item.url);
+    scored.bookId = item.bookId;
+    evaluated.push(scored);
+  }
+
+  evaluated.sort((a, b) => verdictRank[a.verdict] - verdictRank[b.verdict]);
+
+  return {
+    queriesExecuted: queries,
+    candidates: evaluated,
+    providerStatuses,
+    warnings: Array.from(new Set(warnings)),
+    operatingMode: policy.mode,
+  };
+}

@@ -5,6 +5,8 @@ import {
   Camera,
   Upload,
   RotateCw,
+  Crop,
+  RefreshCw,
   Trash2,
   Sparkles,
   ScanText,
@@ -12,74 +14,233 @@ import {
   CheckCircle2,
   AlertTriangle,
   Loader2,
+  ExternalLink,
+  X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Select } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
-import { preprocessBookImage } from "@/lib/ocr/imagePreprocess";
-import { parseOcrBookPages, type OcrPageInput } from "@/services/bookOcrParser";
-import type { OcrExtractionResult, OcrPageType } from "@/types";
+import { preprocessBookImage, type CropRegionPct } from "@/lib/ocr/imagePreprocess";
+import {
+  extractStructuredOcrSummary,
+  parseOcrBookPages,
+  type OcrPageInput,
+} from "@/services/ocrService";
+import type {
+  OcrExtractionResult,
+  OcrPageType,
+  SecondarySearchCandidate,
+} from "@/types";
 
-interface PhotoItem {
+interface PhotoSlotItem {
   id: string;
   file: File;
   pageType: OcrPageType;
   rotation: 0 | 90 | 180 | 270;
+  crop?: CropRegionPct;
   previewDataUrl: string;
   ocrBlob: Blob;
   base64Jpeg: string;
+  sharpnessScore: number;
+  isBlurry: boolean;
+  isLowResolution: boolean;
+  qualityWarnings: string[];
+  compressedKb: number;
 }
 
-const PAGE_TYPE_OPTIONS: Array<{ value: OcrPageType; label: string }> = [
-  { value: "title_page", label: "Title Page" },
-  { value: "copyright_page", label: "Copyright Page" },
-  { value: "front_cover", label: "Front Cover" },
-  { value: "back_cover", label: "Back Cover" },
+interface CoreCardMeta {
+  pageType: OcrPageType;
+  title: string;
+  requirementLabel: string;
+  requirementVariant: "info" | "warning" | "secondary";
+}
+
+const CORE_CAPTURE_CARDS: CoreCardMeta[] = [
+  {
+    pageType: "front_cover",
+    title: "Front Cover",
+    requirementLabel: "Required for photo lookup",
+    requirementVariant: "info",
+  },
+  {
+    pageType: "back_cover",
+    title: "Back Cover",
+    requirementLabel: "Requested",
+    requirementVariant: "warning",
+  },
+  {
+    pageType: "title_page",
+    title: "Title Page",
+    requirementLabel: "Optional",
+    requirementVariant: "secondary",
+  },
+  {
+    pageType: "copyright_page",
+    title: "Copyright Page",
+    requirementLabel: "Optional",
+    requirementVariant: "secondary",
+  },
+];
+
+const EXTRA_PAGE_OPTIONS: Array<{ value: OcrPageType; label: string }> = [
   { value: "last_page", label: "Last Numbered Page" },
   { value: "purchase_invoice", label: "Purchase Invoice" },
 ];
 
+const VERDICT_BADGE: Record<
+  SecondarySearchCandidate["verdict"],
+  { label: string; variant: "success" | "warning" | "error" | "secondary" }
+> = {
+  exact_edition_match: { label: "Exact Edition Match", variant: "success" },
+  partial_match: { label: "Partial Match", variant: "warning" },
+  unverified: { label: "Unverified Title Match", variant: "secondary" },
+  edition_mismatch: { label: "Different Edition", variant: "error" },
+};
+
 export function BookPhotoScanner({
   initialCaptureMode,
+  showFallbackNotice = true,
   onApplyExtraction,
   onSearchWithExtracted,
+  onSelectOnlineCandidate,
 }: {
   initialCaptureMode?: "camera" | "upload";
+  showFallbackNotice?: boolean;
   onApplyExtraction: (result: OcrExtractionResult) => void;
   onSearchWithExtracted: (query: string, type: "title" | "author" | "isbn") => void;
+  onSelectOnlineCandidate?: (
+    candidate: SecondarySearchCandidate,
+    extraction: OcrExtractionResult | null
+  ) => void;
 }) {
-  const uploadInputRef = React.useRef<HTMLInputElement | null>(null);
-  const cameraInputRef = React.useRef<HTMLInputElement | null>(null);
+  const [photos, setPhotos] = React.useState<PhotoSlotItem[]>([]);
+  const [extraPageType, setExtraPageType] = React.useState<OcrPageType>("last_page");
+  const [croppingId, setCroppingId] = React.useState<string | null>(null);
 
-  const [photos, setPhotos] = React.useState<PhotoItem[]>([]);
-  const [defaultPageType, setDefaultPageType] = React.useState<OcrPageType>("title_page");
+  // Live Camera Modal State (smartphone rear + laptop webcam)
+  const [cameraModalPageType, setCameraModalPageType] = React.useState<OcrPageType | null>(null);
+  const [videoDevices, setVideoDevices] = React.useState<MediaDeviceInfo[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = React.useState<string>("");
+  const [cameraError, setCameraError] = React.useState<string | null>(null);
+  const videoRef = React.useRef<HTMLVideoElement | null>(null);
+  const streamRef = React.useRef<MediaStream | null>(null);
+  const fileInputsRef = React.useRef<Record<string, HTMLInputElement | null>>({});
+
+  // OCR & Secondary Search State
   const [processingOcr, setProcessingOcr] = React.useState(false);
   const [ocrProgress, setOcrProgress] = React.useState(0);
   const [ocrStatusLabel, setOcrStatusLabel] = React.useState("");
+  const [analyzingAndSearching, setAnalyzingAndSearching] = React.useState(false);
   const [extraction, setExtraction] = React.useState<OcrExtractionResult | null>(null);
+  const [uncertainFields, setUncertainFields] = React.useState<string[]>([]);
   const [editableText, setEditableText] = React.useState("");
   const [visionLoading, setVisionLoading] = React.useState(false);
   const [visionNotice, setVisionNotice] = React.useState<string | null>(null);
+  const [secondaryQueries, setSecondaryQueries] = React.useState<string[]>([]);
+  const [onlineMatches, setOnlineMatches] = React.useState<SecondarySearchCandidate[]>([]);
+  const [secondaryLoading, setSecondaryLoading] = React.useState(false);
+  const [secondaryError, setSecondaryError] = React.useState<string | null>(null);
   const [error, setError] = React.useState<string | null>(null);
 
-  const addFiles = async (fileList: FileList | null) => {
-    if (!fileList || fileList.length === 0) return;
+  const stopCameraStream = React.useCallback(() => {
+    if (streamRef.current) {
+      for (const track of streamRef.current.getTracks()) {
+        track.stop();
+      }
+      streamRef.current = null;
+    }
+  }, []);
+
+  React.useEffect(() => {
+    return () => {
+      stopCameraStream();
+    };
+  }, [stopCameraStream]);
+
+  const startLiveCamera = async (pageType: OcrPageType, deviceId?: string) => {
+    setCameraModalPageType(pageType);
+    setCameraError(null);
+    stopCameraStream();
+
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+      setCameraError("Live webcam unavailable in this browser. Use Upload / Mobile Capture.");
+      return;
+    }
+
+    try {
+      const constraints: MediaStreamConstraints = {
+        video: deviceId
+          ? { deviceId: { exact: deviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+          : { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+        audio: false,
+      };
+      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      streamRef.current = stream;
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+        await videoRef.current.play().catch(() => {});
+      }
+      const devices = await navigator.mediaDevices.enumerateDevices().catch(() => []);
+      setVideoDevices(devices.filter((d) => d.kind === "videoinput"));
+    } catch {
+      setCameraError(
+        "Camera permission blocked or no camera detected. You can capture or upload an image file below."
+      );
+    }
+  };
+
+  const captureFromLiveCamera = async () => {
+    if (!videoRef.current || !cameraModalPageType) return;
+    const video = videoRef.current;
+    const canvas = document.createElement("canvas");
+    canvas.width = video.videoWidth || 1280;
+    canvas.height = video.videoHeight || 720;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, "image/jpeg", 0.92)
+    );
+    if (!blob) return;
+
+    const capturedFile = new File([blob], `${cameraModalPageType}-${Date.now()}.jpg`, {
+      type: "image/jpeg",
+    });
+    const targetType = cameraModalPageType;
+    stopCameraStream();
+    setCameraModalPageType(null);
+    await addFilesForPageType([capturedFile], targetType, true);
+  };
+
+  const addFilesForPageType = async (
+    files: File[] | FileList | null,
+    pageType: OcrPageType,
+    replaceExistingForCore = false
+  ) => {
+    if (!files || files.length === 0) return;
     setError(null);
 
-    const added: PhotoItem[] = [];
-    for (let i = 0; i < fileList.length; i++) {
-      const file = fileList[i];
+    const added: PhotoSlotItem[] = [];
+    const len = files.length;
+    for (let i = 0; i < len; i++) {
+      const file = files[i];
       if (!file.type.startsWith("image/")) continue;
       try {
         const pre = await preprocessBookImage(file, 0);
         added.push({
           id: `${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
           file,
-          pageType: defaultPageType,
+          pageType,
           rotation: 0,
           previewDataUrl: pre.previewDataUrl,
           ocrBlob: pre.ocrBlob,
           base64Jpeg: pre.base64Jpeg,
+          sharpnessScore: pre.sharpnessScore,
+          isBlurry: pre.isBlurry,
+          isLowResolution: pre.isLowResolution,
+          qualityWarnings: pre.qualityWarnings,
+          compressedKb: Math.max(1, Math.round(pre.compressedBytes / 1024)),
         });
       } catch (err) {
         setError(err instanceof Error ? err.message : "Failed to preprocess uploaded image.");
@@ -87,42 +248,103 @@ export function BookPhotoScanner({
     }
 
     if (added.length > 0) {
-      setPhotos((prev) => [...prev, ...added]);
+      setPhotos((prev) => {
+        if (replaceExistingForCore) {
+          const filtered = prev.filter((p) => p.pageType !== pageType);
+          return [...filtered, ...added];
+        }
+        return [...prev, ...added];
+      });
     }
   };
 
-  const rotatePhoto = async (id: string) => {
+  const reprocessPhoto = async (
+    id: string,
+    nextRot: 0 | 90 | 180 | 270,
+    nextCrop?: CropRegionPct
+  ) => {
     const target = photos.find((p) => p.id === id);
     if (!target) return;
-    const nextRot = ((target.rotation + 90) % 360) as 0 | 90 | 180 | 270;
     try {
-      const pre = await preprocessBookImage(target.file, nextRot);
+      const pre = await preprocessBookImage(target.file, nextRot, nextCrop);
       setPhotos((prev) =>
         prev.map((p) =>
           p.id === id
             ? {
                 ...p,
                 rotation: nextRot,
+                crop: nextCrop,
                 previewDataUrl: pre.previewDataUrl,
                 ocrBlob: pre.ocrBlob,
                 base64Jpeg: pre.base64Jpeg,
+                sharpnessScore: pre.sharpnessScore,
+                isBlurry: pre.isBlurry,
+                isLowResolution: pre.isLowResolution,
+                qualityWarnings: pre.qualityWarnings,
+                compressedKb: Math.max(1, Math.round(pre.compressedBytes / 1024)),
               }
             : p
         )
       );
     } catch {
-      setError("Could not rotate image.");
+      setError("Could not transform image.");
     }
   };
 
   const removePhoto = (id: string) => {
     setPhotos((prev) => prev.filter((p) => p.id !== id));
+    if (croppingId === id) setCroppingId(null);
   };
 
-  const runFreeOcr = async () => {
+  const runSecondaryOnlineSearch = async (ext: OcrExtractionResult) => {
+    const hasQueryableData = Boolean(
+      ext.title?.value || ext.isbn13?.value || ext.authors.length > 0
+    );
+    if (!hasQueryableData) return;
+
+    setSecondaryLoading(true);
+    setSecondaryError(null);
+    try {
+      const res = await fetch("/api/books/search", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: "secondary_photo",
+          captured: {
+            title: ext.title?.value ?? null,
+            authors: ext.authors ?? [],
+            publisher: ext.publisherName?.value ?? null,
+            edition: ext.edition?.value ?? null,
+            year: ext.publisherYear?.value ?? null,
+            isbn13: ext.isbn13?.value ?? null,
+          },
+        }),
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        queriesExecuted?: string[];
+        candidates?: SecondarySearchCandidate[];
+        error?: string;
+      };
+      if (!res.ok) {
+        setSecondaryError(body.error ?? `Secondary search failed (HTTP ${res.status}).`);
+        return;
+      }
+      setSecondaryQueries(body.queriesExecuted ?? []);
+      setOnlineMatches(body.candidates ?? []);
+    } catch {
+      setSecondaryError("Network error running automatic secondary online search.");
+    } finally {
+      setSecondaryLoading(false);
+    }
+  };
+
+  const runFullPhotoAnalysisAndSearch = async () => {
     if (photos.length === 0) return;
     setError(null);
     setVisionNotice(null);
+    setSecondaryError(null);
+    setOnlineMatches([]);
+    setAnalyzingAndSearching(true);
     setProcessingOcr(true);
     setOcrProgress(0);
     setOcrStatusLabel("Initializing free Tesseract OCR engine...");
@@ -147,7 +369,7 @@ export function BookPhotoScanner({
       for (let i = 0; i < photos.length; i++) {
         const photo = photos[i];
         setOcrStatusLabel(
-          `Reading image ${i + 1} of ${photos.length} (${photo.pageType.replace("_", " ")})...`
+          `Extracting text ${i + 1} of ${photos.length} (${photo.pageType.replace("_", " ")})...`
         );
         const result = await worker.recognize(photo.ocrBlob);
         pageInputs.push({
@@ -158,9 +380,125 @@ export function BookPhotoScanner({
         });
       }
 
-      const parsed = parseOcrBookPages(pageInputs);
-      setExtraction(parsed);
-      setEditableText(parsed.combinedText);
+      const summary = extractStructuredOcrSummary(pageInputs);
+      let finalExtraction = summary.structuredFields;
+      setUncertainFields(summary.uncertainFields);
+      setExtraction(finalExtraction);
+      setEditableText(finalExtraction.combinedText);
+
+      // Optional server-side multimodal vision enhancement (auto-skips if unconfigured)
+      try {
+        setVisionLoading(true);
+        const visionRes = await fetch("/api/books/analyze-images", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            images: photos.slice(0, 6).map((p) => ({
+              pageType: p.pageType,
+              base64Jpeg: p.base64Jpeg,
+            })),
+            ocrTextHint: finalExtraction.combinedText || undefined,
+          }),
+        });
+        const vBody = (await visionRes.json().catch(() => ({}))) as {
+          configured?: boolean;
+          extracted?: {
+            title?: string | null;
+            subtitle?: string | null;
+            authors?: string[];
+            isbn13?: string | null;
+            isbn10?: string | null;
+            publisherName?: string | null;
+            publisherYear?: string | null;
+            publisherPlace?: string | null;
+            edition?: string | null;
+            volume?: string | null;
+            pageCount?: string | null;
+            callNumber?: string | null;
+            subjectName?: string | null;
+            keywords?: string[];
+            detectedMrp?: string | null;
+            invoicePrice?: string | null;
+            billNumber?: string | null;
+            billDate?: string | null;
+            sourcePage?: OcrPageType;
+            engine?: "gemini_vision" | "openai_vision";
+          } | null;
+          warnings?: string[];
+        };
+
+        if (vBody.configured && vBody.extracted) {
+          const ext = vBody.extracted;
+          const srcPage = ext.sourcePage ?? photos[0]?.pageType ?? "front_cover";
+          finalExtraction = {
+            ...finalExtraction,
+            engine: "tesseract+gemini",
+            title: ext.title
+              ? { value: ext.title, confidence: "high", sourcePage: srcPage }
+              : finalExtraction.title,
+            subtitle: ext.subtitle
+              ? { value: ext.subtitle, confidence: "high", sourcePage: srcPage }
+              : finalExtraction.subtitle,
+            authors: ext.authors?.length ? ext.authors : finalExtraction.authors,
+            isbn13: ext.isbn13
+              ? { value: ext.isbn13, confidence: "high", sourcePage: srcPage }
+              : finalExtraction.isbn13,
+            isbn10: ext.isbn10
+              ? { value: ext.isbn10, confidence: "high", sourcePage: srcPage }
+              : finalExtraction.isbn10,
+            publisherName: ext.publisherName
+              ? { value: ext.publisherName, confidence: "high", sourcePage: srcPage }
+              : finalExtraction.publisherName,
+            publisherYear: ext.publisherYear
+              ? { value: ext.publisherYear, confidence: "high", sourcePage: srcPage }
+              : finalExtraction.publisherYear,
+            publisherPlace: ext.publisherPlace
+              ? { value: ext.publisherPlace, confidence: "high", sourcePage: srcPage }
+              : finalExtraction.publisherPlace,
+            edition: ext.edition
+              ? { value: ext.edition, confidence: "high", sourcePage: srcPage }
+              : finalExtraction.edition,
+            volume: ext.volume
+              ? { value: ext.volume, confidence: "high", sourcePage: srcPage }
+              : finalExtraction.volume,
+            pageCount: ext.pageCount
+              ? { value: ext.pageCount, confidence: "high", sourcePage: srcPage }
+              : finalExtraction.pageCount,
+            callNumber: ext.callNumber
+              ? { value: ext.callNumber, confidence: "medium", sourcePage: srcPage }
+              : finalExtraction.callNumber,
+            subjectName: ext.subjectName
+              ? { value: ext.subjectName, confidence: "medium", sourcePage: srcPage }
+              : finalExtraction.subjectName,
+            keywords: ext.keywords?.length ? ext.keywords : finalExtraction.keywords,
+            detectedMrp: ext.detectedMrp ?? finalExtraction.detectedMrp,
+            invoicePrice: ext.invoicePrice
+              ? { value: ext.invoicePrice, confidence: "medium", sourcePage: "purchase_invoice" }
+              : finalExtraction.invoicePrice,
+            billNumber: ext.billNumber
+              ? { value: ext.billNumber, confidence: "medium", sourcePage: "purchase_invoice" }
+              : finalExtraction.billNumber,
+            billDate: ext.billDate
+              ? { value: ext.billDate, confidence: "medium", sourcePage: "purchase_invoice" }
+              : finalExtraction.billDate,
+            suggestedTitleQuery: ext.title ?? finalExtraction.suggestedTitleQuery,
+            suggestedAuthorQuery: ext.authors?.[0] ?? finalExtraction.suggestedAuthorQuery,
+          };
+          setExtraction(finalExtraction);
+          setVisionNotice(
+            `Enhanced with ${ext.engine === "openai_vision" ? "OpenAI Vision" : "Gemini Vision"}.`
+          );
+        } else if (vBody.warnings?.length) {
+          setVisionNotice(vBody.warnings[0]);
+        }
+      } catch {
+        setVisionNotice("Cloud Vision unavailable; free Tesseract OCR results retained.");
+      } finally {
+        setVisionLoading(false);
+      }
+
+      // Mandatory Section 4: Automatic Secondary Web Search after photo extraction
+      await runSecondaryOnlineSearch(finalExtraction);
     } catch (err) {
       setError(
         err instanceof Error
@@ -172,468 +510,650 @@ export function BookPhotoScanner({
         await worker.terminate().catch(() => {});
       }
       setProcessingOcr(false);
+      setAnalyzingAndSearching(false);
     }
   };
 
-  const handleReparseEditedText = () => {
+  const handleReparseAndResearch = async () => {
     const fallbackPage: OcrPageInput = {
-      pageType: photos[0]?.pageType ?? "title_page",
+      pageType: photos[0]?.pageType ?? "front_cover",
       text: editableText,
       confidence: 80,
       rotationApplied: 0,
     };
     const parsed = parseOcrBookPages([fallbackPage]);
     setExtraction(parsed);
+    await runSecondaryOnlineSearch(parsed);
   };
 
-  const enhanceWithGeminiVision = async () => {
-    if (photos.length === 0) return;
-    setVisionLoading(true);
-    setVisionNotice(null);
-    setError(null);
+  const hasFrontCover = photos.some((p) => p.pageType === "front_cover");
+  const photoForSlot = (pageType: OcrPageType) =>
+    photos.find((p) => p.pageType === pageType);
 
-    try {
-      const res = await fetch("/api/ocr/extract", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          images: photos.slice(0, 6).map((p) => ({
-            pageType: p.pageType,
-            base64Jpeg: p.base64Jpeg,
-          })),
-          ocrTextHint: editableText || undefined,
-        }),
-      });
+  const renderPhotoControls = (photo: PhotoSlotItem, coreMode = false) => {
+    const isCropping = croppingId === photo.id;
+    const crop = photo.crop ?? { xPct: 0, yPct: 0, wPct: 100, hPct: 100 };
 
-      const body = (await res.json().catch(() => ({}))) as {
-        configured?: boolean;
-        error?: string;
-        extracted?: {
-          title?: string | null;
-          subtitle?: string | null;
-          authors?: string[];
-          isbn13?: string | null;
-          isbn10?: string | null;
-          publisherName?: string | null;
-          publisherYear?: string | null;
-          publisherPlace?: string | null;
-          edition?: string | null;
-          volume?: string | null;
-          pageCount?: string | null;
-          callNumber?: string | null;
-          subjectName?: string | null;
-          keywords?: string[];
-          detectedMrp?: string | null;
-          invoicePrice?: string | null;
-          billNumber?: string | null;
-          billDate?: string | null;
-          sourcePage?: OcrPageType;
-        };
-      };
+    return (
+      <div className="space-y-2">
+        <div className="relative overflow-hidden rounded-lg border border-slate-200 bg-slate-100 aspect-[4/3]">
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src={photo.previewDataUrl}
+            alt={photo.pageType}
+            className="h-full w-full object-contain"
+          />
+        </div>
 
-      if (!res.ok || !body.extracted) {
-        setVisionNotice(
-          body.error ?? "Gemini Vision unavailable — free Tesseract OCR remains active."
-        );
-        return;
-      }
+        <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-[#64748B]">
+          <span>Compressed: {photo.compressedKb} KB</span>
+          <span>Sharpness: {photo.sharpnessScore}</span>
+        </div>
 
-      const ext = body.extracted;
-      const srcPage = ext.sourcePage ?? photos[0]?.pageType ?? "title_page";
+        {photo.qualityWarnings.length > 0 && (
+          <div className="rounded-md border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] text-amber-900">
+            {photo.qualityWarnings.map((w, idx) => (
+              <p key={idx}>• {w}</p>
+            ))}
+          </div>
+        )}
 
-      const base: OcrExtractionResult = extraction ?? {
-        rawTextByPage: [],
-        combinedText: editableText,
-        authors: [],
-        keywords: [],
-        lowConfidenceFields: [],
-        engine: "gemini_vision",
-        suggestedTitleQuery: "",
-        suggestedAuthorQuery: "",
-      };
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-7 px-2 text-[11px]"
+            onClick={() =>
+              void reprocessPhoto(
+                photo.id,
+                ((photo.rotation + 90) % 360) as 0 | 90 | 180 | 270,
+                photo.crop
+              )
+            }
+            title="Rotate 90 degrees"
+          >
+            <RotateCw className="h-3 w-3" />
+            <span>Rotate</span>
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant={isCropping ? "default" : "outline"}
+            className="h-7 px-2 text-[11px]"
+            onClick={() => setCroppingId(isCropping ? null : photo.id)}
+          >
+            <Crop className="h-3 w-3" />
+            <span>Crop</span>
+          </Button>
+          {coreMode && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-7 px-2 text-[11px]"
+              onClick={() => void startLiveCamera(photo.pageType)}
+            >
+              <RefreshCw className="h-3 w-3" />
+              <span>Retake</span>
+            </Button>
+          )}
+          <button
+            type="button"
+            onClick={() => removePhoto(photo.id)}
+            className="ml-auto p-1 text-slate-400 hover:text-[#DC2626] cursor-pointer"
+            aria-label="Remove image"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+          </button>
+        </div>
 
-      const merged: OcrExtractionResult = {
-        ...base,
-        engine: extraction ? "tesseract+gemini" : "gemini_vision",
-        title: ext.title
-          ? { value: ext.title, confidence: "high", sourcePage: srcPage }
-          : base.title,
-        subtitle: ext.subtitle
-          ? { value: ext.subtitle, confidence: "high", sourcePage: srcPage }
-          : base.subtitle,
-        authors: ext.authors?.length ? ext.authors : base.authors,
-        authorsConfidence: ext.authors?.length ? "high" : base.authorsConfidence,
-        isbn13: ext.isbn13
-          ? { value: ext.isbn13, confidence: "high", sourcePage: srcPage }
-          : base.isbn13,
-        isbn10: ext.isbn10
-          ? { value: ext.isbn10, confidence: "high", sourcePage: srcPage }
-          : base.isbn10,
-        publisherName: ext.publisherName
-          ? { value: ext.publisherName, confidence: "high", sourcePage: srcPage }
-          : base.publisherName,
-        publisherYear: ext.publisherYear
-          ? { value: ext.publisherYear, confidence: "high", sourcePage: srcPage }
-          : base.publisherYear,
-        publisherPlace: ext.publisherPlace
-          ? { value: ext.publisherPlace, confidence: "high", sourcePage: srcPage }
-          : base.publisherPlace,
-        edition: ext.edition
-          ? { value: ext.edition, confidence: "high", sourcePage: srcPage }
-          : base.edition,
-        volume: ext.volume
-          ? { value: ext.volume, confidence: "high", sourcePage: srcPage }
-          : base.volume,
-        pageCount: ext.pageCount
-          ? { value: ext.pageCount, confidence: "high", sourcePage: srcPage }
-          : base.pageCount,
-        callNumber: ext.callNumber
-          ? { value: ext.callNumber, confidence: "medium", sourcePage: srcPage }
-          : base.callNumber,
-        subjectName: ext.subjectName
-          ? { value: ext.subjectName, confidence: "medium", sourcePage: srcPage }
-          : base.subjectName,
-        keywords: ext.keywords?.length ? ext.keywords : base.keywords,
-        detectedMrp: ext.detectedMrp ?? base.detectedMrp,
-        invoicePrice: ext.invoicePrice
-          ? { value: ext.invoicePrice, confidence: "medium", sourcePage: "purchase_invoice" }
-          : base.invoicePrice,
-        billNumber: ext.billNumber
-          ? { value: ext.billNumber, confidence: "medium", sourcePage: "purchase_invoice" }
-          : base.billNumber,
-        billDate: ext.billDate
-          ? { value: ext.billDate, confidence: "medium", sourcePage: "purchase_invoice" }
-          : base.billDate,
-        suggestedTitleQuery: ext.title ?? base.suggestedTitleQuery,
-        suggestedAuthorQuery: ext.authors?.[0] ?? base.suggestedAuthorQuery,
-      };
-
-      setExtraction(merged);
-      setVisionNotice("Enhanced extraction completed via server-side Gemini Vision.");
-    } catch {
-      setVisionNotice("Could not reach Gemini Vision endpoint; free OCR results retained.");
-    } finally {
-      setVisionLoading(false);
-    }
+        {isCropping && (
+          <div className="rounded-lg border border-emerald-200 bg-emerald-50/40 p-2 space-y-1.5 text-[11px]">
+            <div className="flex items-center justify-between font-medium text-[#065F46]">
+              <span>Crop Region (%)</span>
+              <div className="flex gap-1.5">
+                <button
+                  type="button"
+                  className="underline cursor-pointer"
+                  onClick={() =>
+                    void reprocessPhoto(photo.id, photo.rotation, {
+                      xPct: 8,
+                      yPct: 8,
+                      wPct: 84,
+                      hPct: 84,
+                    })
+                  }
+                >
+                  Trim Margins
+                </button>
+                <button
+                  type="button"
+                  className="underline cursor-pointer"
+                  onClick={() => void reprocessPhoto(photo.id, photo.rotation, undefined)}
+                >
+                  Reset
+                </button>
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              <label className="flex flex-col">
+                Left ({crop.xPct}%)
+                <input
+                  type="range"
+                  min={0}
+                  max={45}
+                  value={crop.xPct}
+                  onChange={(e) => {
+                    const x = Number(e.target.value);
+                    void reprocessPhoto(photo.id, photo.rotation, {
+                      ...crop,
+                      xPct: x,
+                      wPct: Math.max(20, Math.min(100 - x, crop.wPct)),
+                    });
+                  }}
+                />
+              </label>
+              <label className="flex flex-col">
+                Top ({crop.yPct}%)
+                <input
+                  type="range"
+                  min={0}
+                  max={45}
+                  value={crop.yPct}
+                  onChange={(e) => {
+                    const y = Number(e.target.value);
+                    void reprocessPhoto(photo.id, photo.rotation, {
+                      ...crop,
+                      yPct: y,
+                      hPct: Math.max(20, Math.min(100 - y, crop.hPct)),
+                    });
+                  }}
+                />
+              </label>
+            </div>
+          </div>
+        )}
+      </div>
+    );
   };
 
   return (
-    <div className="rounded-xl border border-emerald-200 bg-white p-4 space-y-4">
+    <div className="rounded-xl border border-emerald-200 bg-white p-5 space-y-4 shadow-[0_1px_3px_rgba(15,23,42,0.04)]">
+      {showFallbackNotice && (
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-3 text-sm font-medium text-[#065F46]">
+          Book details could not be identified using the barcode. Please capture the front and back
+          covers.
+        </div>
+      )}
+
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h4 className="text-sm font-semibold text-[#0F172A] flex items-center gap-2">
             <ScanText className="h-4 w-4 text-[#065F46]" />
-            <span>AI Book Photo Scanner (Free Tesseract OCR + Optional Gemini Vision)</span>
+            <span>AI Book Photo Scanner (Free Tesseract OCR + Automatic Web Research)</span>
           </h4>
           <p className="text-xs text-[#64748B]">
-            Capture or upload front cover, back cover, title page, copyright page, last page, or
-            purchase invoice.
+            Capture using smartphone rear camera or laptop webcam, or upload book images. Printed
+            MRP is never copied into Purchase Price.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <Select
-            aria-label="Default photo page type"
-            value={defaultPageType}
-            onChange={(e) => setDefaultPageType(e.target.value as OcrPageType)}
+            aria-label="Additional page type"
+            value={extraPageType}
+            onChange={(e) => setExtraPageType(e.target.value as OcrPageType)}
             className="h-9 text-xs w-44"
           >
-            {PAGE_TYPE_OPTIONS.map((opt) => (
+            {EXTRA_PAGE_OPTIONS.map((opt) => (
               <option key={opt.value} value={opt.value}>
-                Next Photo: {opt.label}
+                Extra: {opt.label}
               </option>
             ))}
           </Select>
-
           <Button
             type="button"
             size="sm"
-            variant={initialCaptureMode === "camera" ? "default" : "outline"}
-            onClick={() => cameraInputRef.current?.click()}
-          >
-            <Camera className="h-3.5 w-3.5" />
-            <span>Take Photo</span>
-          </Button>
-          <input
-            ref={cameraInputRef}
-            type="file"
-            accept="image/*"
-            capture="environment"
-            onChange={(e) => {
-              void addFiles(e.target.files);
-              e.target.value = "";
-            }}
-            className="hidden"
-          />
-
-          <Button
-            type="button"
-            size="sm"
-            variant={initialCaptureMode === "upload" ? "default" : "outline"}
-            onClick={() => uploadInputRef.current?.click()}
+            variant="outline"
+            onClick={() => fileInputsRef.current[`extra-${extraPageType}`]?.click()}
           >
             <Upload className="h-3.5 w-3.5" />
-            <span>Upload Images</span>
+            <span>Add Extra Page</span>
           </Button>
           <input
-            ref={uploadInputRef}
+            ref={(el) => {
+              fileInputsRef.current[`extra-${extraPageType}`] = el;
+            }}
             type="file"
             accept="image/*"
             multiple
+            className="hidden"
             onChange={(e) => {
-              void addFiles(e.target.files);
+              void addFilesForPageType(e.target.files, extraPageType, false);
               e.target.value = "";
             }}
-            className="hidden"
           />
         </div>
       </div>
 
-      {/* Uploaded Photo Previews */}
-      {photos.length > 0 && (
-        <div className="space-y-3">
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-            {photos.map((photo) => (
-              <div
-                key={photo.id}
-                className="rounded-xl border border-slate-200 bg-slate-50 p-2.5 space-y-2"
-              >
-                <div className="relative aspect-[4/3] overflow-hidden rounded-lg bg-slate-900">
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img
-                    src={photo.previewDataUrl}
-                    alt={photo.pageType}
-                    className="h-full w-full object-contain"
-                  />
+      {/* 4 Core Responsive Capture Cards: Front Cover, Back Cover, Title Page, Copyright Page */}
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        {CORE_CAPTURE_CARDS.map((card) => {
+          const item = photoForSlot(card.pageType);
+          return (
+            <div
+              key={card.pageType}
+              className="rounded-xl border border-slate-200 bg-slate-50/60 p-3 flex flex-col justify-between gap-3"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[#0F172A]">{card.title}</span>
+                <Badge variant={card.requirementVariant} className="text-[10px]">
+                  {card.requirementLabel}
+                </Badge>
+              </div>
+
+              {item ? (
+                renderPhotoControls(item, true)
+              ) : (
+                <div className="rounded-lg border border-dashed border-slate-300 bg-white p-4 text-center space-y-2.5">
+                  <p className="text-[11px] text-[#64748B]">
+                    No {card.title.toLowerCase()} captured yet
+                  </p>
+                  <div className="flex flex-wrap justify-center gap-1.5">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={initialCaptureMode === "camera" ? "default" : "outline"}
+                      className="h-8 px-2.5 text-xs"
+                      onClick={() => void startLiveCamera(card.pageType)}
+                    >
+                      <Camera className="h-3.5 w-3.5" />
+                      <span>Camera</span>
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-8 px-2.5 text-xs"
+                      onClick={() => fileInputsRef.current[card.pageType]?.click()}
+                    >
+                      <Upload className="h-3.5 w-3.5" />
+                      <span>Upload</span>
+                    </Button>
+                  </div>
                 </div>
-                <div className="flex items-center gap-1.5">
-                  <Select
-                    aria-label="Photo page type"
-                    value={photo.pageType}
-                    onChange={(e) =>
-                      setPhotos((prev) =>
-                        prev.map((p) =>
-                          p.id === photo.id
-                            ? { ...p, pageType: e.target.value as OcrPageType }
-                            : p
-                        )
-                      )
-                    }
-                    className="h-8 text-xs flex-1"
-                  >
-                    {PAGE_TYPE_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </Select>
-                  <Button
-                    type="button"
-                    size="icon"
-                    variant="outline"
-                    className="h-8 w-8"
-                    onClick={() => void rotatePhoto(photo.id)}
-                    title="Rotate 90 degrees"
-                  >
-                    <RotateCw className="h-3.5 w-3.5" />
-                  </Button>
-                  <Button
-                    type="button"
-                    size="icon"
-                    variant="ghost"
-                    className="h-8 w-8 text-[#DC2626]"
-                    onClick={() => removePhoto(photo.id)}
-                    title="Remove photo"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </Button>
+              )}
+
+              <input
+                ref={(el) => {
+                  fileInputsRef.current[card.pageType] = el;
+                }}
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={(e) => {
+                  void addFilesForPageType(e.target.files, card.pageType, true);
+                  e.target.value = "";
+                }}
+              />
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Extra Added Images (e.g. Last Numbered Page, Purchase Invoice) */}
+      {photos.filter((p) => p.pageType === "last_page" || p.pageType === "purchase_invoice")
+        .length > 0 && (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          {photos
+            .filter((p) => p.pageType === "last_page" || p.pageType === "purchase_invoice")
+            .map((p) => (
+              <div key={p.id} className="rounded-xl border border-slate-200 bg-slate-50/60 p-3 space-y-2">
+                <div className="flex items-center justify-between">
+                  <Badge variant="info" className="text-[10px]">
+                    {p.pageType === "purchase_invoice" ? "Purchase Invoice" : "Last Page"}
+                  </Badge>
                 </div>
+                {renderPhotoControls(p, false)}
               </div>
             ))}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2.5">
-            <Button
-              type="button"
-              onClick={() => void runFreeOcr()}
-              disabled={processingOcr}
-            >
-              {processingOcr ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                <ScanText className="h-4 w-4" />
-              )}
-              <span>Extract Book Details (Free OCR)</span>
-            </Button>
-
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => void enhanceWithGeminiVision()}
-              disabled={visionLoading}
-            >
-              {visionLoading ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                <Sparkles className="h-4 w-4 text-[#065F46]" />
-              )}
-              <span>Enhance with Gemini Vision (Optional)</span>
-            </Button>
-          </div>
         </div>
       )}
 
-      {/* OCR Progress Bar */}
-      {processingOcr && (
-        <div className="space-y-1.5 rounded-xl border border-emerald-200 bg-emerald-50/70 p-3">
-          <div className="flex items-center justify-between text-xs font-medium text-[#065F46]">
-            <span>{ocrStatusLabel}</span>
-            <span className="font-mono">{ocrProgress}%</span>
+      {/* Live Camera Capture Viewfinder (Smartphone rear / Laptop webcam) */}
+      {cameraModalPageType && (
+        <div className="rounded-xl border-2 border-[#065F46] bg-slate-950 p-4 text-white space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-semibold">
+              Live Camera Capture — {cameraModalPageType.replace("_", " ").toUpperCase()}
+            </span>
+            <div className="flex items-center gap-2">
+              {videoDevices.length > 1 && (
+                <Select
+                  value={selectedDeviceId}
+                  onChange={(e) => {
+                    setSelectedDeviceId(e.target.value);
+                    void startLiveCamera(cameraModalPageType, e.target.value);
+                  }}
+                  className="h-8 bg-slate-900 text-white text-xs border-slate-700"
+                >
+                  {videoDevices.map((d, idx) => (
+                    <option key={d.deviceId} value={d.deviceId}>
+                      {d.label || `Camera ${idx + 1}`}
+                    </option>
+                  ))}
+                </Select>
+              )}
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  stopCameraStream();
+                  setCameraModalPageType(null);
+                }}
+              >
+                <X className="h-3.5 w-3.5" />
+                <span>Close</span>
+              </Button>
+            </div>
+          </div>
+
+          {cameraError ? (
+            <div className="rounded-lg bg-amber-950/80 border border-amber-700 p-3 text-xs space-y-2">
+              <p>{cameraError}</p>
+              <input
+                type="file"
+                accept="image/*"
+                capture="environment"
+                onChange={(e) => {
+                  const type = cameraModalPageType;
+                  stopCameraStream();
+                  setCameraModalPageType(null);
+                  void addFilesForPageType(e.target.files, type, true);
+                }}
+              />
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <video
+                ref={videoRef}
+                autoPlay
+                playsInline
+                muted
+                className="w-full max-h-80 rounded-lg bg-black object-contain"
+              />
+              <div className="flex justify-center gap-3">
+                <Button type="button" onClick={() => void captureFromLiveCamera()}>
+                  <Camera className="h-4 w-4" />
+                  <span>Capture Photo</span>
+                </Button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Primary Action Bar */}
+      {photos.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          <Button
+            type="button"
+            disabled={processingOcr || analyzingAndSearching}
+            onClick={() => void runFullPhotoAnalysisAndSearch()}
+          >
+            {processingOcr || analyzingAndSearching ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <Sparkles className="h-4 w-4" />
+            )}
+            <span>
+              {analyzingAndSearching
+                ? "Analyzing & Searching Online..."
+                : `Extract Info & Search Online (${photos.length})`}
+            </span>
+          </Button>
+          {!hasFrontCover && (
+            <span className="text-xs text-[#D97706]">
+              Tip: Add the Front Cover photo for strongest edition identification.
+            </span>
+          )}
+        </div>
+      )}
+
+      {(processingOcr || analyzingAndSearching) && (
+        <div className="space-y-1.5 rounded-lg border border-emerald-200 bg-emerald-50/70 p-3">
+          <p className="text-xs font-semibold text-[#065F46]">
+            Analyzing book images and searching online for matching information.
+          </p>
+          <div className="flex justify-between text-[11px] font-medium text-[#065F46]">
+            <span>{ocrStatusLabel || "Running OCR..."}</span>
+            <span>{ocrProgress}%</span>
           </div>
           <div className="h-2 w-full overflow-hidden rounded-full bg-emerald-100">
             <div
-              className="h-full bg-[#065F46] transition-all duration-150"
+              className="h-full bg-[#065F46] transition-all duration-200"
               style={{ width: `${ocrProgress}%` }}
             />
           </div>
-        </div>
-      )}
-
-      {error && (
-        <div className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-[#DC2626]">
-          {error}
+          {visionLoading && (
+            <p className="text-[11px] text-[#065F46]">
+              Running optional server-side Vision enhancement...
+            </p>
+          )}
         </div>
       )}
 
       {visionNotice && (
-        <div className="rounded-xl border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-900">
+        <p className="rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-900">
           {visionNotice}
-        </div>
+        </p>
+      )}
+      {error && (
+        <p className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-[#DC2626]">
+          {error}
+        </p>
       )}
 
-      {/* Extracted Results & Raw OCR Text */}
+      {/* Side-by-Side Results: Extracted Book Image Info vs Matching Online Search Results */}
       {extraction && (
-        <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <CheckCircle2 className="h-4 w-4 text-[#16A34A]" />
-              <span className="text-sm font-semibold text-[#0F172A]">
-                Extracted Book Information ({extraction.engine})
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 border-t border-slate-200 pt-4">
+          {/* LEFT: Extracted Book Information */}
+          <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/60 p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold uppercase tracking-wide text-[#065F46]">
+                1. Extracted from Book Images
               </span>
+              <Badge variant="info">{extraction.engine}</Badge>
             </div>
 
-            {extraction.lowConfidenceFields.length > 0 && (
-              <Badge variant="warning">
-                <AlertTriangle className="h-3 w-3" />
-                Low confidence: {extraction.lowConfidenceFields.join(", ")}
-              </Badge>
+            {extraction.detectedMrp && (
+              <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 p-2.5 text-xs text-amber-950">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-[#D97706] mt-0.5" />
+                <span>
+                  Detected printed cover <strong>{extraction.detectedMrp}</strong>. This is NOT
+                  copied into Purchase Price (#9).
+                </span>
+              </div>
             )}
-          </div>
 
-          <div className="grid grid-cols-1 gap-2 text-xs sm:grid-cols-2 lg:grid-cols-3">
-            <div>
-              <span className="text-[#64748B]">Title:</span>{" "}
-              <strong className="text-[#0F172A]">{extraction.title?.value || "—"}</strong>
-            </div>
-            <div>
-              <span className="text-[#64748B]">Authors:</span>{" "}
-              <strong className="text-[#0F172A]">
-                {extraction.authors.join(", ") || "—"}
-              </strong>
-            </div>
-            <div>
-              <span className="text-[#64748B]">ISBN-13:</span>{" "}
-              <strong className="font-mono text-[#0F172A]">
-                {extraction.isbn13?.value || "—"}
-              </strong>
-            </div>
-            <div>
-              <span className="text-[#64748B]">Publisher:</span>{" "}
-              <strong className="text-[#0F172A]">
-                {extraction.publisherName?.value || "—"}
-              </strong>
-            </div>
-            <div>
-              <span className="text-[#64748B]">Year / Place:</span>{" "}
-              <strong className="text-[#0F172A]">
-                {extraction.publisherYear?.value || "—"} /{" "}
+            <div className="grid grid-cols-1 gap-1.5 text-xs sm:grid-cols-2">
+              <div>
+                <strong>Title:</strong> {extraction.title?.value || "—"}
+              </div>
+              <div>
+                <strong>Authors:</strong> {extraction.authors.join(", ") || "—"}
+              </div>
+              <div>
+                <strong>ISBN-13:</strong> {extraction.isbn13?.value || "—"}
+              </div>
+              <div>
+                <strong>Publisher:</strong> {extraction.publisherName?.value || "—"}
+              </div>
+              <div>
+                <strong>Year / Place:</strong> {extraction.publisherYear?.value || "—"} /{" "}
                 {extraction.publisherPlace?.value || "—"}
-              </strong>
+              </div>
+              <div>
+                <strong>Edition / Pages:</strong> {extraction.edition?.value || "—"} /{" "}
+                {extraction.pageCount?.value || "—"}
+              </div>
             </div>
-            <div>
-              <span className="text-[#64748B]">Edition / Pages:</span>{" "}
-              <strong className="text-[#0F172A]">
-                {extraction.edition?.value || "—"} / {extraction.pageCount?.value || "—"}
-              </strong>
+
+            {uncertainFields.length > 0 && (
+              <p className="text-[11px] text-[#D97706]">
+                Needs librarian review: <strong>{uncertainFields.join(", ")}</strong>
+              </p>
+            )}
+
+            <div className="space-y-1">
+              <div className="flex items-center justify-between">
+                <label className="text-[11px] font-medium text-[#64748B]">
+                  Observed Raw OCR Text (editable)
+                </label>
+                <button
+                  type="button"
+                  onClick={() => void handleReparseAndResearch()}
+                  className="text-[11px] font-medium text-[#065F46] hover:underline cursor-pointer"
+                >
+                  Re-Parse &amp; Re-Search
+                </button>
+              </div>
+              <textarea
+                rows={4}
+                value={editableText}
+                onChange={(e) => setEditableText(e.target.value)}
+                className="w-full rounded-lg border border-slate-200 bg-white p-2 text-xs font-mono text-[#0F172A]"
+              />
+            </div>
+
+            <div className="flex flex-wrap gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => onApplyExtraction(extraction)}
+              >
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                <span>Populate Form From Photos Only</span>
+              </Button>
+              {extraction.suggestedTitleQuery && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  onClick={() =>
+                    onSearchWithExtracted(extraction.suggestedTitleQuery, "title")
+                  }
+                >
+                  <Search className="h-3.5 w-3.5" />
+                  <span>Manual Title Search</span>
+                </Button>
+              )}
             </div>
           </div>
 
-          {extraction.detectedMrp && (
-            <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
-              <strong>Printed Cover MRP Detected:</strong> {extraction.detectedMrp} — kept out of
-              Purchase Price automatically. Only Purchase Invoice prices populate Excel Column 9.
+          {/* RIGHT: Automatic Secondary Web Search Matching Results */}
+          <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/60 p-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold uppercase tracking-wide text-[#065F46]">
+                2. Matching Online Search Results
+              </span>
+              {secondaryLoading && (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#065F46]" />
+              )}
             </div>
-          )}
 
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between">
-              <label
-                htmlFor="ocr-raw-text"
-                className="text-xs font-semibold text-[#64748B]"
-              >
-                Extracted OCR Text (Editable)
-              </label>
-              <button
-                type="button"
-                onClick={handleReparseEditedText}
-                className="text-xs font-medium text-[#065F46] hover:underline cursor-pointer"
-              >
-                Re-parse Edited Text
-              </button>
-            </div>
-            <textarea
-              id="ocr-raw-text"
-              rows={4}
-              value={editableText}
-              onChange={(e) => setEditableText(e.target.value)}
-              className="w-full rounded-xl border border-slate-200 bg-white p-2.5 font-mono text-xs text-[#0F172A] focus:outline-none focus:ring-2 focus:ring-[#065F46]/30"
-            />
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              type="button"
-              onClick={() => onApplyExtraction(extraction)}
-            >
-              <CheckCircle2 className="h-4 w-4" />
-              <span>Apply Extracted Fields to 24-Field Form</span>
-            </Button>
-
-            {extraction.suggestedTitleQuery && (
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() =>
-                  onSearchWithExtracted(extraction.suggestedTitleQuery, "title")
-                }
-              >
-                <Search className="h-4 w-4" />
-                <span>Search by Extracted Title</span>
-              </Button>
+            {secondaryQueries.length > 0 && (
+              <p className="text-[11px] text-[#64748B]">
+                Queries: {secondaryQueries.slice(0, 3).join(" · ")}
+              </p>
             )}
 
-            {extraction.suggestedAuthorQuery && (
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() =>
-                  onSearchWithExtracted(extraction.suggestedAuthorQuery, "author")
-                }
-              >
-                <Search className="h-4 w-4" />
-                <span>Search by Extracted Author</span>
-              </Button>
+            {secondaryError && (
+              <p className="text-xs text-[#DC2626]">{secondaryError}</p>
             )}
+
+            {!secondaryLoading && onlineMatches.length === 0 && (
+              <p className="text-xs text-[#64748B]">
+                No matching online edition found yet. You can refine the extracted OCR text and
+                click &ldquo;Re-Parse &amp; Re-Search&rdquo;, or use &ldquo;Populate Form From
+                Photos Only&rdquo;.
+              </p>
+            )}
+
+            <div className="space-y-2 max-h-80 overflow-y-auto">
+              {onlineMatches.map((cand, idx) => {
+                const vBadge = VERDICT_BADGE[cand.verdict] ?? VERDICT_BADGE.unverified;
+                return (
+                  <div
+                    key={`${cand.metadata.isbn_13 ?? cand.metadata.title}-${idx}`}
+                    className="rounded-lg border border-slate-200 bg-white p-2.5 space-y-1.5 text-xs"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="font-semibold text-[#0F172A] truncate">
+                          {cand.metadata.title}
+                        </p>
+                        <p className="text-[11px] text-[#64748B] truncate">
+                          {cand.metadata.authors.join(", ") || "Unknown"} ·{" "}
+                          {cand.metadata.publisher_name || "—"} (
+                          {cand.metadata.publisher_year || "—"}) ·{" "}
+                          {cand.metadata.edition || "No edition"} ·{" "}
+                          {cand.metadata.isbn_13 || "No ISBN"}
+                        </p>
+                      </div>
+                      <Badge variant={vBadge.variant} className="text-[10px]">
+                        {vBadge.label}
+                      </Badge>
+                    </div>
+
+                    {(cand.matchReasons.length > 0 || cand.mismatchReasons.length > 0) && (
+                      <p className="text-[11px] text-[#64748B]">
+                        {cand.matchReasons.join(" · ")}
+                        {cand.mismatchReasons.length > 0
+                          ? ` | Mismatch: ${cand.mismatchReasons.join("; ")}`
+                          : ""}
+                      </p>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <span className="text-[10px] font-mono text-[#64748B]">
+                        Source: {cand.metadata.metadata_source}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        {cand.sourceUrl && (
+                          <a
+                            href={cand.sourceUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-[11px] text-[#065F46] hover:underline"
+                          >
+                            <span>Source</span>
+                            <ExternalLink className="h-3 w-3" />
+                          </a>
+                        )}
+                        <Button
+                          type="button"
+                          size="sm"
+                          className="h-7 px-2.5 text-[11px]"
+                          onClick={() => {
+                            if (onSelectOnlineCandidate) {
+                              onSelectOnlineCandidate(cand, extraction);
+                            } else {
+                              onApplyExtraction(extraction);
+                            }
+                          }}
+                        >
+                          Use &amp; Merge Edition
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           </div>
         </div>
       )}

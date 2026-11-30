@@ -12,8 +12,10 @@ import { Badge } from "@/components/ui/badge";
 import { useSettings } from "@/hooks/useSettings";
 import { useToast } from "@/components/ui/toast";
 import type {
+  AiOperatingMode,
   BookTypeOption,
   HardwareScannerSuffix,
+  ProviderAvailability,
   ScannerMode,
   UserRole,
 } from "@/types";
@@ -29,10 +31,20 @@ export function SettingsClient({ userRole }: { userRole: UserRole }) {
   const [newLocName, setNewLocName] = React.useState("");
   const [newLocFloor, setNewLocFloor] = React.useState("");
   const [stateInput, setStateInput] = React.useState("");
+  const [providers, setProviders] = React.useState<ProviderAvailability[]>([]);
 
   React.useEffect(() => {
     setStateInput(settings.state_options.join(", "));
   }, [settings.state_options]);
+
+  React.useEffect(() => {
+    void fetch("/api/providers/status", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { providers?: ProviderAvailability[] } | null) => {
+        if (d?.providers) setProviders(d.providers);
+      })
+      .catch(() => {});
+  }, [settings.ai_mode, settings.advanced_ai_approved]);
 
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -59,6 +71,9 @@ export function SettingsClient({ userRole }: { userRole: UserRole }) {
         payload.default_state = settings.default_state;
         payload.default_timezone = settings.default_timezone;
         payload.state_options = parsedStates.length > 0 ? parsedStates : settings.state_options;
+        payload.ai_mode = settings.ai_mode ?? "free";
+        payload.advanced_ai_approved = Boolean(settings.advanced_ai_approved);
+        payload.daily_paid_request_limit = settings.daily_paid_request_limit ?? 50;
       }
 
       const res = await fetch("/api/settings", {
@@ -362,6 +377,120 @@ export function SettingsClient({ userRole }: { userRole: UserRole }) {
               </span>
               <CheckCircle2 className="ml-auto h-4 w-4 text-[#16A34A]" />
             </div>
+          </CardContent>
+        </Card>
+
+        {/* AI Discovery Mode & Billing Governance */}
+        <Card>
+          <CardHeader>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <CardTitle>AI Discovery Mode &amp; Provider Controls</CardTitle>
+                <CardDescription>
+                  Free Mode restricts lookup to Local DB, Google Books, Open Library, free
+                  Gemini quota, and offline Tesseract OCR. Advanced AI Mode enables paid web
+                  search APIs only with explicit Administrator approval.
+                </CardDescription>
+              </div>
+              <Badge
+                variant={
+                  settings.ai_mode === "advanced_ai" && settings.advanced_ai_approved
+                    ? "info"
+                    : "success"
+                }
+              >
+                {settings.ai_mode === "advanced_ai" && settings.advanced_ai_approved
+                  ? "Advanced AI Mode Active"
+                  : "Free Mode Active"}
+              </Badge>
+            </div>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+              <div className="space-y-1.5">
+                <Label htmlFor="ai-mode-select">Operating Mode</Label>
+                <Select
+                  id="ai-mode-select"
+                  disabled={!isAdmin}
+                  value={settings.ai_mode ?? "free"}
+                  onChange={(e) =>
+                    setSettings((s) => ({
+                      ...s,
+                      ai_mode: e.target.value as AiOperatingMode,
+                    }))
+                  }
+                >
+                  <option value="free">Free Mode (Zero Paid Billing)</option>
+                  <option value="advanced_ai">Advanced AI Mode (Requires Approval)</option>
+                </Select>
+              </div>
+
+              <div className="flex items-center justify-between rounded-xl border border-slate-200 p-3">
+                <div>
+                  <span className="text-xs font-semibold text-[#0F172A] block">
+                    Administrator Approval for Paid APIs
+                  </span>
+                  <span className="text-[11px] text-[#64748B]">
+                    Required before OpenAI or Custom Search runs
+                  </span>
+                </div>
+                <Switch
+                  disabled={!isAdmin}
+                  checked={Boolean(settings.advanced_ai_approved)}
+                  onCheckedChange={(c) =>
+                    setSettings((s) => ({ ...s, advanced_ai_approved: c }))
+                  }
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <Label htmlFor="paid-limit">Daily Paid Request Budget</Label>
+                <Input
+                  id="paid-limit"
+                  type="number"
+                  min={1}
+                  max={5000}
+                  disabled={!isAdmin}
+                  value={settings.daily_paid_request_limit ?? 50}
+                  onChange={(e) =>
+                    setSettings((s) => ({
+                      ...s,
+                      daily_paid_request_limit: Number(e.target.value) || 50,
+                    }))
+                  }
+                />
+              </div>
+            </div>
+
+            {providers.length > 0 && (
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                {providers.map((p) => (
+                  <div
+                    key={p.provider}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <p className="font-semibold text-[#0F172A] truncate">{p.label}</p>
+                      <p className="text-[11px] text-[#64748B] truncate">
+                        {p.note || p.state}
+                      </p>
+                    </div>
+                    <Badge
+                      variant={
+                        p.state === "ready"
+                          ? "success"
+                          : p.state === "quota_exhausted"
+                            ? "warning"
+                            : "secondary"
+                      }
+                      className="text-[10px] shrink-0"
+                    >
+                      {p.state.replace(/_/g, " ")}
+                    </Badge>
+                  </div>
+                ))}
+              </div>
+            )}
           </CardContent>
         </Card>
 

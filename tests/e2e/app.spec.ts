@@ -49,43 +49,64 @@ test.describe("SmartLib AI UI & Responsive Verification", () => {
       });
     });
 
+    const mockBookPayload = {
+      found: true,
+      lookupStatus: "found",
+      barcode: "9780134685991",
+      rawBarcode: "9780134685991",
+      detectedFormat: "ISBN-13",
+      isIsbn: true,
+      checksumValid: true,
+      isbn13: "9780134685991",
+      isbn10: "0134685997",
+      source: "google_books",
+      matchedBookId: null,
+      existingCopiesCount: 0,
+      missingFields: [],
+      warnings: [],
+      providerStatuses: [{ provider: "google_books", label: "Google Books", status: "found" }],
+      stages: [
+        { key: "local_db", label: "Local Database", activeLabel: "Searching", state: "not_found" },
+        { key: "google_books", label: "Google Books", activeLabel: "Searching", state: "found" },
+        { key: "open_library", label: "Open Library", activeLabel: "Searching", state: "skipped" },
+        { key: "ready", label: "Book Details Ready", activeLabel: "Ready", state: "found" },
+      ],
+      metadata: {
+        isbn_13: "9780134685991",
+        isbn_10: "0134685997",
+        title: "Effective Java",
+        subtitle: "Third Edition",
+        authors: ["Joshua Bloch"],
+        page_count: 412,
+        edition: "3rd",
+        volume: null,
+        publisher_name: "Addison-Wesley Professional",
+        publisher_year: "2018",
+        publisher_place: "Boston",
+        subjects: ["Computer Science"],
+        keywords: ["Java"],
+        description: null,
+        language: "en",
+        cover_url: null,
+        metadata_source: "google_books",
+        field_sources: { title: "google_books", authors: "google_books" },
+        conflicts: [],
+      },
+    };
+
     await page.route("**/api/books/lookup*", async (route) => {
       await route.fulfill({
         status: 200,
         contentType: "application/json",
-        body: JSON.stringify({
-          found: true,
-          barcode: "9780134685991",
-          detectedFormat: "ISBN-13",
-          isIsbn: true,
-          isbn13: "9780134685991",
-          isbn10: "0134685997",
-          source: "google_books",
-          matchedBookId: null,
-          existingCopiesCount: 0,
-          warnings: [],
-          metadata: {
-            isbn_13: "9780134685991",
-            isbn_10: "0134685997",
-            title: "Effective Java",
-            subtitle: "Third Edition",
-            authors: ["Joshua Bloch"],
-            page_count: 412,
-            edition: "3rd",
-            volume: null,
-            publisher_name: "Addison-Wesley Professional",
-            publisher_year: "2018",
-            publisher_place: "Boston",
-            subjects: ["Computer Science"],
-            keywords: ["Java"],
-            description: null,
-            language: "en",
-            cover_url: null,
-            metadata_source: "google_books",
-            field_sources: { title: "google_books", authors: "google_books" },
-            conflicts: [],
-          },
-        }),
+        body: JSON.stringify(mockBookPayload),
+      });
+    });
+
+    await page.route("**/api/books/discover*", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(mockBookPayload),
       });
     });
 
@@ -155,27 +176,47 @@ test.describe("SmartLib AI UI & Responsive Verification", () => {
       });
     });
 
+    const fallbackPayload = {
+      found: false,
+      lookupStatus: "invalid_checksum",
+      barcode: "9780134685990",
+      rawBarcode: "9780134685990",
+      detectedFormat: "ISBN-13",
+      isIsbn: true,
+      checksumValid: false,
+      isbn13: null,
+      isbn10: null,
+      source: "none",
+      matchedBookId: null,
+      existingCopiesCount: 0,
+      requiresPhotoFallback: true,
+      warnings: [
+        "Checksum mismatch detected on printed barcode.",
+        "Book details could not be identified using the barcode. Please capture the front and back covers.",
+      ],
+      providerStatuses: [],
+      stages: [
+        { key: "local_db", label: "Local Database", activeLabel: "Searching", state: "not_found" },
+        { key: "google_books", label: "Google Books", activeLabel: "Searching", state: "skipped" },
+        { key: "book_photo_scanner", label: "Book Photo Scanner", activeLabel: "Waiting for images", state: "searching" },
+      ],
+      missingFields: ["Title", "Authors"],
+      metadata: null,
+    };
+
     await page.route("**/api/books/lookup*", async (route) => {
       await route.fulfill({
         status: 200,
         contentType: "application/json",
-        body: JSON.stringify({
-          found: false,
-          lookupStatus: "invalid_checksum",
-          barcode: "9780134685990",
-          rawBarcode: "9780134685990",
-          detectedFormat: "ISBN-13",
-          isIsbn: true,
-          checksumValid: false,
-          isbn13: null,
-          isbn10: null,
-          source: null,
-          matchedBookId: null,
-          existingCopiesCount: 0,
-          warnings: ["Checksum mismatch detected on printed barcode."],
-          providerStatuses: [],
-          metadata: null,
-        }),
+        body: JSON.stringify(fallbackPayload),
+      });
+    });
+
+    await page.route("**/api/books/discover*", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(fallbackPayload),
       });
     });
 
@@ -188,9 +229,12 @@ test.describe("SmartLib AI UI & Responsive Verification", () => {
     await page.getByRole("button", { name: /Fetch Book Details/i }).click();
 
     await expect(page.getByText("Invalid ISBN Checksum")).toBeVisible();
+    await expect(
+      page.getByText("Intelligent Multi-Source Discovery Progress")
+    ).toBeVisible();
     await expect(page.getByRole("button", { name: /Retry Search/i })).toBeVisible();
     await expect(page.getByRole("button", { name: /Search by Title/i })).toBeVisible();
-    await expect(page.getByRole("button", { name: /Scan Book Photos/i })).toBeVisible();
+    await expect(page.getByRole("button", { name: /Scan Book Photos/i }).first()).toBeVisible();
     await expect(page.getByRole("button", { name: /Upload Book Images/i })).toBeVisible();
     await expect(page.getByRole("button", { name: /Enter Details Manually/i })).toBeVisible();
 
@@ -198,12 +242,13 @@ test.describe("SmartLib AI UI & Responsive Verification", () => {
     await expect(page.getByLabel(/#1\s*Accession Number/i)).toHaveValue("000999");
     await expect(page.getByLabel(/#13\s*ISBN 13/i)).toHaveValue("9780134685990");
 
-    // Opening Book Photo Scanner should render capture workflow without overflow
-    await page.getByRole("button", { name: /Scan Book Photos/i }).click();
+    // Automatic Book Photo Scanner activates showing cover cards without horizontal overflow
     await expect(
       page.getByRole("heading", { name: /AI Book Photo Scanner/i })
     ).toBeVisible();
-    await expect(page.getByRole("button", { name: /Take Photo/i })).toBeVisible();
+    await expect(page.getByText("Front Cover", { exact: true })).toBeVisible();
+    await expect(page.getByText("Back Cover", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: /^Camera$/i }).first()).toBeVisible();
 
     const overflow = await page.evaluate(
       () => document.documentElement.scrollWidth > window.innerWidth

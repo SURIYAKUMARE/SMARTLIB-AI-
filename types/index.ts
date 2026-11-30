@@ -17,11 +17,106 @@ export type MetadataSource =
   | "internet_archive"
   | "library_of_congress"
   | "crossref"
+  | "google_search"
+  | "gemini_research"
+  | "openai_research"
   | "ocr"
   | "gemini_vision"
+  | "openai_vision"
   | "ocr_merged"
   | "merged"
   | "manual";
+
+export type AiOperatingMode = "free" | "advanced_ai";
+
+export type ProviderRunState =
+  | "waiting"
+  | "searching"
+  | "found"
+  | "partial_match"
+  | "not_found"
+  | "unavailable"
+  | "api_error"
+  | "skipped";
+
+export type DiscoveryStageKey =
+  | "local_db"
+  | "google_books"
+  | "open_library"
+  | "google_search"
+  | "gemini_research"
+  | "openai_research"
+  | "book_photo_scanner"
+  | "ocr"
+  | "secondary_search"
+  | "metadata_verification"
+  | "ready";
+
+export interface DiscoveryStageStatus {
+  key: DiscoveryStageKey;
+  label: string;
+  activeLabel: string;
+  state: ProviderRunState;
+  message?: string;
+  sourceUrl?: string;
+  startedAt?: string;
+  completedAt?: string;
+}
+
+export interface FieldProvenance {
+  value: string;
+  sourceProvider: MetadataSource | "manual";
+  sourceUrl?: string;
+  imageReference?: string;
+  evidence?: string;
+  verificationStatus:
+    | "verified"
+    | "evidence_backed"
+    | "ocr_extracted"
+    | "inferred"
+    | "needs_review"
+    | "manual";
+  conflictStatus: "none" | "conflicting" | "resolved";
+  retrievedAt: string;
+}
+
+export interface SourceReference {
+  provider: MetadataSource | "manual";
+  label: string;
+  url?: string;
+  title?: string;
+  snippet?: string;
+  retrievedAt: string;
+}
+
+export type EditionMatchVerdict =
+  | "exact_edition_match"
+  | "partial_match"
+  | "edition_mismatch"
+  | "unverified";
+
+export interface SecondarySearchCandidate {
+  metadata: NormalizedBookMetadata;
+  bookId?: string;
+  verdict: EditionMatchVerdict;
+  matchReasons: string[];
+  mismatchReasons: string[];
+  sourceUrl?: string;
+}
+
+export interface ProviderAvailability {
+  provider: MetadataSource;
+  label: string;
+  configured: boolean;
+  enabled: boolean;
+  billable: boolean;
+  requiresAdminApproval: boolean;
+  state: "ready" | "missing_key" | "disabled" | "admin_approval_required" | "quota_exhausted";
+  model?: string;
+  dailyUsed: number;
+  dailyLimit: number;
+  note?: string;
+}
 
 export type LookupStatus =
   | "found"
@@ -248,6 +343,8 @@ export interface NormalizedBookMetadata {
   field_sources: Record<string, MetadataSource | "manual">;
   conflicts: MetadataConflict[];
   lowConfidenceFields?: string[];
+  fieldProvenance?: Record<string, FieldProvenance>;
+  sourceUrls?: SourceReference[];
 }
 
 export interface BookLookupResponse {
@@ -265,9 +362,25 @@ export interface BookLookupResponse {
   existingCopiesCount: number;
   metadata: NormalizedBookMetadata | null;
   providerStatuses: ProviderStatus[];
+  stages?: DiscoveryStageStatus[];
+  discoveryId?: string;
+  discoveryMethod?: string;
+  requiresPhotoFallback?: boolean;
+  sourceReferences?: SourceReference[];
+  operatingMode?: AiOperatingMode;
   missingFields: string[];
   warnings: string[];
   error?: string;
+}
+
+export interface DiscoverySessionSnapshot {
+  discoveryId: string;
+  barcode: string;
+  status: "running" | "completed" | "cancelled" | "failed" | "needs_photos";
+  stages: DiscoveryStageStatus[];
+  result?: BookLookupResponse;
+  error?: string;
+  updatedAt: string;
 }
 
 export interface SessionDefaultsConfig {
@@ -293,6 +406,9 @@ export interface LibrarySettings {
   scanner_sound_enabled: boolean;
   scanner_vibration_enabled: boolean;
   default_timezone: string;
+  ai_mode?: AiOperatingMode;
+  advanced_ai_approved?: boolean;
+  daily_paid_request_limit?: number;
   session_defaults: Partial<SessionDefaultsConfig>;
   departments: Array<{ id: string; name: string; code: string | null; is_active: boolean }>;
   locations: Array<{ id: string; name: string; floor_or_wing: string | null; is_active: boolean }>;

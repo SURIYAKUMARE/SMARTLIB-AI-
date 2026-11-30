@@ -54,6 +54,10 @@ export async function GET() {
     scanner_vibration_enabled:
       usr?.scanner_vibration_enabled ?? lib?.scanner_vibration_enabled ?? true,
     default_timezone: lib?.default_timezone ?? "Asia/Kolkata",
+    ai_mode: lib?.ai_mode === "advanced_ai" ? "advanced_ai" : "free",
+    advanced_ai_approved: Boolean(lib?.advanced_ai_approved),
+    daily_paid_request_limit:
+      typeof lib?.daily_paid_request_limit === "number" ? lib.daily_paid_request_limit : 50,
     session_defaults: usr?.session_defaults ?? lib?.session_defaults ?? {},
     departments: deptsRes.data ?? [],
     locations: locsRes.data ?? [],
@@ -131,6 +135,18 @@ export async function PATCH(request: Request) {
   if (body.state_options !== undefined) libraryFields.state_options = body.state_options;
   if (body.default_state !== undefined) libraryFields.default_state = body.default_state;
   if (body.default_timezone !== undefined) libraryFields.default_timezone = body.default_timezone;
+  if (body.ai_mode === "free" || body.ai_mode === "advanced_ai") {
+    libraryFields.ai_mode = body.ai_mode;
+  }
+  if (body.advanced_ai_approved !== undefined) {
+    libraryFields.advanced_ai_approved = Boolean(body.advanced_ai_approved);
+  }
+  if (body.daily_paid_request_limit !== undefined) {
+    const n = Number(body.daily_paid_request_limit);
+    if (Number.isFinite(n) && n >= 1 && n <= 5000) {
+      libraryFields.daily_paid_request_limit = Math.round(n);
+    }
+  }
 
   if (Object.keys(libraryFields).length > 0) {
     const forbidden = requireRole(profile, ["administrator"]);

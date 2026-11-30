@@ -11,11 +11,11 @@ Production full-stack library accessioning, dual barcode scanning, automated ISB
    - **Barcode Machine (HID Keyboard-Wedge)**: Supports wired USB, 2.4GHz wireless USB, USB OTG, and Bluetooth HID scanners with configurable `Enter`, `Tab`, or manual submit suffixes.
    - **Phone Camera / Webcam**: Real-time camera scanning via `@zxing/browser` and `MediaDevices` API with rear-camera preference, camera switching, torch/flashlight toggle (when supported), autofocus, sound/haptics, barcode image upload, and automatic camera resource cleanup.
    - **Manual Entry**: Type or paste ISBN-10, ISBN-13, or library barcodes.
-3. **Multi-Source Barcode Lookup, Learning DB & Photo OCR**:
-   - Validates ISBN-10 / ISBN-13 checksums, converts ISBN-10 ↔ ISBN-13, preserves raw scanned barcodes verbatim (even on checksum failures), and distinguishes `invalid_checksum`, `not_found`, `api_auth_error`, `api_quota_exceeded`, `network_error`, `incomplete_metadata`, and `non_isbn_unmapped`.
-   - Server-side lookup priority: **Learned Barcode Mappings (`barcode_mappings`) → Local Verified Catalogue → ISBN Cache → Google Books API → Open Library API (Books, Editions, Authors, Works) → Library of Congress → Crossref → Internet Archive**.
-   - **Scan Book Photos Fallback**: Free client-side OCR via `tesseract.js` with canvas contrast/rotation preprocessing plus optional server-side `GEMINI_API_KEY` Vision extraction for Front Cover, Back Cover, Title Page, Copyright Page, Last Page, and Purchase Invoice (keeping printed MRP strictly separate from library purchase price).
-   - Verifies edition ISBN match strictly, displays per-field source provenance, and highlights conflicts and low-confidence OCR values before saving to permanently teach `barcode_mappings`.
+3. **Intelligent Multi-Source Book Discovery Engine (Levels 1 → 5 + Photo Search)**:
+   - Validates ISBN-10 / ISBN-13 checksums, preserves raw scanned barcodes verbatim even on checksum failure, and distinguishes `invalid_checksum`, `not_found`, `api_auth_error`, `api_quota_exceeded`, `network_error`, `incomplete_metadata`, and `non_isbn_unmapped`.
+   - **5-Level Automatic Pipeline**: **Level 1 Local DB (`barcode_mappings`, verified `books`, `isbn_cache`) → Level 2 Google Books & Open Library (+ LoC, Crossref, Internet Archive) → Level 3 Google Web Search (`GOOGLE_SEARCH_API_KEY`) → Level 4 Gemini AI Google Search Grounding → Level 5 OpenAI Responses `web_search` (Administrator-approved Advanced AI Mode only)**.
+   - **Automatic Photo Capture + Mandatory Secondary Online Search**: Automatically activates when barcode lookup fails (`Front Cover`, `Back Cover`, `Title Page`, `Copyright Page`), supports smartphone rear camera & laptop webcam, crop, rotation, Laplacian blur detection, compression, free `tesseract.js` OCR (+ optional Gemini/OpenAI Vision), and automatically runs a secondary online edition-verified search using extracted metadata.
+   - Tracks per-field provenance (`sourceProvider`, `sourceUrl`, `evidence`, `verificationStatus`, `conflictStatus`, timestamp), never confuses printed cover MRP with library purchase price, and permanently teaches `barcode_mappings` on save.
 4. **Exact 24-Field Excel Form & Export**:
    - Populates and verifies all 24 exact columns matching `templates/book template.xlsx` (`book template.xlsx`), leaving unavailable fields blank (never fabricating Call Numbers, Editions, Volumes, Publisher Places, or Purchase Prices).
    - Saves atomically via PostgreSQL RPC `save_book_copy_transaction`, supports **Save and Scan Next** with Accession Number auto-increment, **Bulk Entry** session defaults, **Offline Draft Queue** via IndexedDB, **Excel Import**, and **Exact Original Template Excel Export**.
@@ -26,7 +26,7 @@ Production full-stack library accessioning, dual barcode scanning, automated ISB
 
 - `app/` — Next.js App Router pages (`/dashboard`, `/scan`, `/books`, `/books/[id]`, `/bulk-entry`, `/import`, `/export`, `/history`, `/scanner-test`, `/reports`, `/settings`, `/users`) and REST API routes (`app/api/`). Direct workstation access opens straight to `/dashboard` without a login gate.
 - `components/` — Reusable UI primitives (`ui/`), layout (`AppShell.tsx`, `AuthenticatedPageShell.tsx`), scanners (`AccessionNumberInput.tsx`, `ScannerModeSelector.tsx`, `CameraScanner.tsx`, `HardwareScanner.tsx`, `ManualScanner.tsx`, `ScannerTest.tsx`), and book/Excel workflows (`BookDetailsForm.tsx`, `BookPreviewCard.tsx`, `BulkEntryPanel.tsx`, `ExcelImport.tsx`, `ExcelExport.tsx`).
-- `services/` — `isbnNormalizer.ts`, `barcodeValidator.ts`, `googleBooksService.ts`, `openLibraryService.ts`, `bookLookupService.ts`, `excelImportService.ts`, `excelExportService.ts`, `offlineSyncService.ts`.
+- `services/` — `bookDiscoveryEngine.ts`, `isbnValidator.ts`, `searchQueryGenerator.ts`, `googleBooksService.ts`, `openLibraryService.ts`, `googleSearchService.ts`, `geminiResearchService.ts`, `openAIResearchService.ts`, `bookVisionService.ts`, `ocrService.ts`, `metadataMergeService.ts`, `metadataVerifier.ts`, `bookLookupService.ts`, `excelImportService.ts`, `excelExportService.ts`, `offlineSyncService.ts`.
 - `lib/` — Supabase SSR clients (`lib/supabase/`), auth & role helpers (`lib/auth/`), accession utilities (`lib/barcode/`), Excel constants/mappers (`lib/excel/`), validation (`lib/validation/`), and rate limiting.
 - `templates/book template.xlsx` — Preserved original 24-column Excel template (`Sheet1`, `Sheet2`, `Sheet3`, blank Row 1, headers on Row 2).
 - `supabase/migrations/001_initial_schema.sql` — Complete PostgreSQL schema, indexes, triggers, transactional save RPC, Row Level Security policies, and initial department/location defaults.
@@ -48,7 +48,8 @@ npm install
 2. Open the **SQL Editor** in your Supabase dashboard and run:
    - `supabase/migrations/001_initial_schema.sql`
    - `supabase/migrations/002_direct_workstation_access.sql` (if upgrading an earlier install)
-   - `supabase/migrations/003_advanced_identification.sql` (adds expanded metadata sources for Internet Archive / Library of Congress / Crossref / OCR / Gemini Vision and auto-learns `barcode_mappings`)
+   - `supabase/migrations/003_advanced_identification.sql`
+   - `supabase/migrations/004_discovery_engine.sql` (adds Google Search / Gemini / OpenAI sources, per-field provenance, Free vs Advanced AI Mode governance, and usage logs)
 3. Copy `.env.example` to `.env.local` and fill in your credentials:
 
 ```env
@@ -57,10 +58,17 @@ NEXT_PUBLIC_SUPABASE_ANON_KEY=YOUR_SUPABASE_ANON_KEY
 GOOGLE_BOOKS_API_KEY=
 GEMINI_API_KEY=
 GEMINI_MODEL=gemini-2.5-flash
+OPENAI_API_KEY=
+OPENAI_MODEL=gpt-4o-mini
+GOOGLE_SEARCH_API_KEY=
+GOOGLE_SEARCH_ENGINE_ID=
+ENABLE_GEMINI_SEARCH=true
+ENABLE_OPENAI_SEARCH=false
+ENABLE_GOOGLE_SEARCH=true
 NEXT_PUBLIC_APP_URL=http://localhost:3000
 ```
 
-> **Note**: `GOOGLE_BOOKS_API_KEY`, `GEMINI_API_KEY`, and `SUPABASE_SERVICE_ROLE_KEY` are optional and strictly server-side. Client-side book photo OCR works completely free via `tesseract.js` without `GEMINI_API_KEY`.
+> **Note**: All search/AI keys are strictly server-side and optional. Free Mode uses Local DB, Google Books, Open Library, free Gemini quota (when configured), and offline `tesseract.js` OCR. Billable APIs remain disabled without explicit Administrator approval in `/settings`.
 
 ### 3. Run Locally
 

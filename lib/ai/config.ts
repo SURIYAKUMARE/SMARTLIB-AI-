@@ -1,0 +1,325 @@
+import type { AiOperatingMode, MetadataSource, ProviderAvailability } from "@/types";
+import type { SupabaseClient } from "@supabase/supabase-js";
+
+export interface ServerAiConfig {
+  googleBooksApiKey: string;
+  geminiApiKey: string;
+  geminiModel: string;
+  openaiApiKey: string;
+  openaiModel: string;
+  googleSearchApiKey: string;
+  googleSearchEngineId: string;
+  enableGeminiSearch: boolean;
+  enableOpenaiSearch: boolean;
+  enableGoogleSearch: boolean;
+}
+
+function parseBoolEnv(val: string | undefined, defaultVal: boolean): boolean {
+  if (val === undefined || val.trim() === "") return defaultVal;
+  return ["1", "true", "yes", "on"].includes(val.trim().toLowerCase());
+}
+
+/**
+ * Strictly server-side environment reader for external search & AI provider keys.
+ * NEVER import this module from a `"use client"` file.
+ */
+export function getServerAiConfig(): ServerAiConfig {
+  return {
+    googleBooksApiKey: process.env.GOOGLE_BOOKS_API_KEY?.trim() || "",
+    geminiApiKey: process.env.GEMINI_API_KEY?.trim() || "",
+    geminiModel: process.env.GEMINI_MODEL?.trim() || "gemini-2.5-flash",
+    openaiApiKey: process.env.OPENAI_API_KEY?.trim() || "",
+    openaiModel: process.env.OPENAI_MODEL?.trim() || "gpt-4o-mini",
+    googleSearchApiKey: process.env.GOOGLE_SEARCH_API_KEY?.trim() || "",
+    googleSearchEngineId: process.env.GOOGLE_SEARCH_ENGINE_ID?.trim() || "",
+    enableGeminiSearch: parseBoolEnv(process.env.ENABLE_GEMINI_SEARCH, true),
+    enableOpenaiSearch: parseBoolEnv(process.env.ENABLE_OPENAI_SEARCH, false),
+    enableGoogleSearch: parseBoolEnv(process.env.ENABLE_GOOGLE_SEARCH, true),
+  };
+}
+
+export interface LibraryAiPolicy {
+  mode: AiOperatingMode;
+  advancedAiApproved: boolean;
+  dailyPaidRequestLimit: number;
+}
+
+export async function getLibraryAiPolicy(
+  supabase?: SupabaseClient | null
+): Promise<LibraryAiPolicy> {
+  if (!supabase) {
+    return { mode: "free", advancedAiApproved: false, dailyPaidRequestLimit: 50 };
+  }
+
+  try {
+    const { data } = await supabase
+      .from("user_settings")
+      .select("ai_mode, advanced_ai_approved, daily_paid_request_limit")
+      .eq("scope", "library")
+      .maybeSingle();
+
+    const mode: AiOperatingMode =
+      data?.ai_mode === "advanced_ai" && data?.advanced_ai_approved === true
+        ? "advanced_ai"
+        : "free";
+    return {
+      mode,
+      advancedAiApproved: Boolean(data?.advanced_ai_approved),
+      dailyPaidRequestLimit:
+        typeof data?.daily_paid_request_limit === "number" && data.daily_paid_request_limit > 0
+          ? data.daily_paid_request_limit
+          : 50,
+    };
+  } catch {
+    return { mode: "free", advancedAiApproved: false, dailyPaidRequestLimit: 50 };
+  }
+}
+
+interface DailyUsageEntry {
+  date: string;
+  counts: Record<string, number>;
+}
+
+const memoryDailyUsage: DailyUsageEntry = {
+  date: new Date().toISOString().slice(0, 10),
+  counts: {},
+};
+
+function todayKey(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function getMemoryCount(provider: string): number {
+  const today = todayKey();
+  if (memoryDailyUsage.date !== today) {
+    memoryDailyUsage.date = today;
+    memoryDailyUsage.counts = {};
+  }
+  return memoryDailyUsage.counts[provider] ?? 0;
+}
+
+function incrementMemoryCount(provider: string): void {
+  const today = todayKey();
+  if (memoryDailyUsage.date !== today) {
+    memoryDailyUsage.date = today;
+    memoryDailyUsage.counts = {};
+  }
+  memoryDailyUsage.counts[provider] = (memoryDailyUsage.counts[provider] ?? 0) + 1;
+}
+
+export async function getDailyProviderUsageCount(
+  provider: MetadataSource,
+  supabase?: SupabaseClient | null
+): Promise<number> {
+  const mem = getMemoryCount(provider);
+  if (!supabase) return mem;
+
+  try {
+    const since = `${todayKey()}T00:00:00.000Z`;
+    const { count } = await supabase
+      .from("provider_usage_logs")
+      .select("id", { count: "exact", head: true })
+      .eq("provider", provider)
+      .gte("created_at", since);
+
+    return Math.max(mem, count ?? 0);
+  } catch {
+    return mem;
+  }
+}
+
+export async function canUseProviderWithinBudget(options: {
+  provider: MetadataSource;
+  billable: boolean;
+  policy: LibraryAiPolicy;
+  supabase?: SupabaseClient | null;
+}): Promise<{ allowed: boolean; reason?: string }> {
+  const { provider, billable, policy, supabase } = options;
+
+  if (billable && (policy.mode !== "advanced_ai" || !policy.advancedAiApproved)) {
+    return {
+      allowed: false,
+      reason: "Disabled in Free Mode (requires Administrator approval in Advanced AI Mode).",
+    };
+  }
+
+  const used = await getDailyProviderUsageCount(provider, supabase);
+  const limit = billable ? policy.dailyPaidRequestLimit : 1000;
+  if (used >= limit) {
+    return {
+      allowed: false,
+      reason: `Daily request budget reached (${used}/${limit}).`,
+    };
+  }
+
+  return { allowed: true };
+}
+
+export async function logProviderUsage(options: {
+  provider: MetadataSource;
+  mode: AiOperatingMode;
+  operation: string;
+  querySummary: string;
+  status: string;
+  billable: boolean;
+  responseTimeMs?: number;
+  actorId?: string | null;
+  supabase?: SupabaseClient | null;
+}): Promise<void> {
+  incrementMemoryCount(options.provider);
+  if (!options.supabase) return;
+
+  try {
+    await options.supabase.from("provider_usage_logs").insert({
+      provider: options.provider,
+      mode: options.mode,
+      operation: options.operation,
+      query_summary: options.querySummary.slice(0, 240),
+      status: options.status,
+      billable: options.billable,
+      response_time_ms: options.responseTimeMs ?? null,
+      actor_id: options.actorId ?? null,
+    });
+  } catch {
+    // Non-blocking audit logging
+  }
+}
+
+export async function buildProviderAvailabilityList(
+  supabase?: SupabaseClient | null
+): Promise<{ policy: LibraryAiPolicy; providers: ProviderAvailability[] }> {
+  const cfg = getServerAiConfig();
+  const policy = await getLibraryAiPolicy(supabase);
+
+  const [gbCount, olCount, gsCount, gemCount, oaiCount] = await Promise.all([
+    getDailyProviderUsageCount("google_books", supabase),
+    getDailyProviderUsageCount("open_library", supabase),
+    getDailyProviderUsageCount("google_search", supabase),
+    getDailyProviderUsageCount("gemini_research", supabase),
+    getDailyProviderUsageCount("openai_research", supabase),
+  ]);
+
+  const paidAllowed = policy.mode === "advanced_ai" && policy.advancedAiApproved;
+
+  const providers: ProviderAvailability[] = [
+    {
+      provider: "local_db",
+      label: "Local Database",
+      configured: Boolean(supabase),
+      enabled: true,
+      billable: false,
+      requiresAdminApproval: false,
+      state: supabase ? "ready" : "missing_key",
+      dailyUsed: 0,
+      dailyLimit: 99999,
+      note: "Supabase verified books, barcode_mappings, and ISBN cache",
+    },
+    {
+      provider: "google_books",
+      label: "Google Books",
+      configured: true,
+      enabled: true,
+      billable: false,
+      requiresAdminApproval: false,
+      state: "ready",
+      dailyUsed: gbCount,
+      dailyLimit: 1000,
+      note: cfg.googleBooksApiKey
+        ? "Using server GOOGLE_BOOKS_API_KEY"
+        : "Public unauthenticated quota",
+    },
+    {
+      provider: "open_library",
+      label: "Open Library",
+      configured: true,
+      enabled: true,
+      billable: false,
+      requiresAdminApproval: false,
+      state: "ready",
+      dailyUsed: olCount,
+      dailyLimit: 1000,
+      note: "Open Library books, editions, authors, and works endpoints",
+    },
+    {
+      provider: "google_search",
+      label: "Google Web Search",
+      configured: Boolean(cfg.googleSearchApiKey && cfg.googleSearchEngineId),
+      enabled: cfg.enableGoogleSearch,
+      billable: true,
+      requiresAdminApproval: true,
+      state: !cfg.enableGoogleSearch
+        ? "disabled"
+        : !(cfg.googleSearchApiKey && cfg.googleSearchEngineId)
+          ? "missing_key"
+          : !paidAllowed
+            ? "admin_approval_required"
+            : gsCount >= policy.dailyPaidRequestLimit
+              ? "quota_exhausted"
+              : "ready",
+      dailyUsed: gsCount,
+      dailyLimit: policy.dailyPaidRequestLimit,
+      note:
+        cfg.googleSearchApiKey && cfg.googleSearchEngineId
+          ? "Google Custom Search JSON API configured"
+          : "Using Gemini Search grounding fallback when Gemini is configured",
+    },
+    {
+      provider: "gemini_research",
+      label: "Gemini AI Research",
+      configured: Boolean(cfg.geminiApiKey),
+      enabled: cfg.enableGeminiSearch,
+      billable: false,
+      requiresAdminApproval: false,
+      model: cfg.geminiModel,
+      state: !cfg.enableGeminiSearch
+        ? "disabled"
+        : !cfg.geminiApiKey
+          ? "missing_key"
+          : gemCount >= 1000
+            ? "quota_exhausted"
+            : "ready",
+      dailyUsed: gemCount,
+      dailyLimit: 1000,
+      note: cfg.geminiApiKey
+        ? `Google Search grounding (${cfg.geminiModel})`
+        : "Set GEMINI_API_KEY to enable grounded research and vision",
+    },
+    {
+      provider: "openai_research",
+      label: "OpenAI Research",
+      configured: Boolean(cfg.openaiApiKey),
+      enabled: cfg.enableOpenaiSearch,
+      billable: true,
+      requiresAdminApproval: true,
+      model: cfg.openaiModel,
+      state: !cfg.enableOpenaiSearch
+        ? "disabled"
+        : !cfg.openaiApiKey
+          ? "missing_key"
+          : !paidAllowed
+            ? "admin_approval_required"
+            : oaiCount >= policy.dailyPaidRequestLimit
+              ? "quota_exhausted"
+              : "ready",
+      dailyUsed: oaiCount,
+      dailyLimit: policy.dailyPaidRequestLimit,
+      note: cfg.openaiApiKey
+        ? `Responses API web_search (${cfg.openaiModel})`
+        : "Set OPENAI_API_KEY and ENABLE_OPENAI_SEARCH=true",
+    },
+    {
+      provider: "ocr",
+      label: "Tesseract.js OCR",
+      configured: true,
+      enabled: true,
+      billable: false,
+      requiresAdminApproval: false,
+      state: "ready",
+      dailyUsed: 0,
+      dailyLimit: 99999,
+      note: "Free offline client-side OCR (works without AI keys)",
+    },
+  ];
+
+  return { policy, providers };
+}

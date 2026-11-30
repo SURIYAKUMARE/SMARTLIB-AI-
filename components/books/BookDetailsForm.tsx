@@ -19,10 +19,12 @@ import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 import type {
   ExcelBookEntry,
+  FieldProvenance,
   FieldStatus,
   LibrarySettings,
   MetadataConflict,
   MetadataSource,
+  SourceReference,
   VerificationStatus,
 } from "@/types";
 
@@ -122,8 +124,12 @@ const COMPACT_SOURCE_NAMES: Record<string, string> = {
   internet_archive: "Archive.org",
   library_of_congress: "LoC",
   crossref: "Crossref",
+  google_search: "Google Web",
+  gemini_research: "Gemini AI",
+  openai_research: "OpenAI Web",
   ocr: "OCR",
-  gemini_vision: "Vision",
+  gemini_vision: "Gemini Vision",
+  openai_vision: "OpenAI Vision",
   ocr_merged: "OCR+Vision",
   merged: "Merged",
   manual: "Manual",
@@ -133,6 +139,8 @@ export function BookDetailsForm({
   entry,
   onChange,
   fieldSources,
+  fieldProvenance = {},
+  sourceReferences = [],
   conflicts = [],
   lowConfidenceFields = [],
   extraAuthors = [],
@@ -152,6 +160,8 @@ export function BookDetailsForm({
   entry: ExcelBookEntry;
   onChange: (field: keyof ExcelBookEntry, value: string) => void;
   fieldSources: Record<string, MetadataSource | "manual">;
+  fieldProvenance?: Record<string, FieldProvenance>;
+  sourceReferences?: SourceReference[];
   conflicts?: MetadataConflict[];
   lowConfidenceFields?: string[];
   extraAuthors?: string[];
@@ -170,6 +180,7 @@ export function BookDetailsForm({
 }) {
   const titleInputRef = React.useRef<HTMLInputElement | null>(null);
   const [manuallyEdited, setManuallyEdited] = React.useState<Set<string>>(new Set());
+  const [showProvenance, setShowProvenance] = React.useState(false);
 
   const conflictByKey = React.useMemo(() => {
     const map = new Map<string, MetadataConflict>();
@@ -281,10 +292,11 @@ export function BookDetailsForm({
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#D97706]" />
             <div>
               <p className="font-semibold">
-                Metadata differences detected between Google Books &amp; Open Library
+                Metadata differences detected across discovery providers
               </p>
               <p className="mt-0.5 text-amber-900/80">
-                Review the highlighted fields below and click your preferred verified value.
+                Conflicting values are never auto-accepted silently. Review the highlighted fields
+                below and select or edit your verified value.
               </p>
             </div>
           </div>
@@ -441,6 +453,58 @@ export function BookDetailsForm({
             );
           })}
         </div>
+
+        {(Object.keys(fieldProvenance).length > 0 || sourceReferences.length > 0) && (
+          <div className="mt-5 border-t border-slate-100 pt-4">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs font-semibold text-[#0F172A]">
+                Field Provenance, Verification Status &amp; Reference URLs
+              </p>
+              <button
+                type="button"
+                onClick={() => setShowProvenance((v) => !v)}
+                className="text-xs font-medium text-[#065F46] hover:underline cursor-pointer"
+              >
+                {showProvenance ? "Hide Details" : "Inspect Provenance"}
+              </button>
+            </div>
+            {showProvenance && (
+              <div className="mt-3 space-y-2 text-xs">
+                {Object.entries(fieldProvenance).map(([fieldKey, prov]) => (
+                  <div
+                    key={fieldKey}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5"
+                  >
+                    <div className="min-w-0">
+                      <span className="font-mono font-semibold text-[#0F172A] mr-2">
+                        {fieldKey}
+                      </span>
+                      <span className="text-[#64748B]">
+                        {prov.sourceProvider} · {prov.verificationStatus}
+                        {prov.evidence ? ` · ${prov.evidence}` : ""}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {prov.sourceUrl && (
+                        <a
+                          href={prov.sourceUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-[#065F46] hover:underline"
+                        >
+                          Source URL
+                        </a>
+                      )}
+                      <span className="text-[10px] text-slate-400">
+                        {prov.retrievedAt.slice(0, 19).replace("T", " ")}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Action Buttons (Sticky on mobile for rapid Save & Scan Next) */}

@@ -80,6 +80,11 @@ import { DELETE as deleteBookDelete } from "@/app/api/books/[id]/route";
 import { GET as exportExcelGet } from "@/app/api/excel/export/route";
 import { GET as lookupBookGet } from "@/app/api/books/lookup/route";
 import { POST as ocrExtractPost } from "@/app/api/ocr/extract/route";
+import { POST as discoverPost } from "@/app/api/books/discover/route";
+import { POST as analyzeImagesPost } from "@/app/api/books/analyze-images/route";
+import { POST as verifyPost } from "@/app/api/books/verify/route";
+import { GET as discoveryStatusGet } from "@/app/api/books/discovery-status/route";
+import { GET as providersStatusGet } from "@/app/api/providers/status/route";
 
 describe("API route integration & authorization", () => {
   beforeEach(() => {
@@ -319,5 +324,103 @@ describe("API route integration & authorization", () => {
     expect(ocrRes.status).toBe(501);
 
     if (prevGemini !== undefined) process.env.GEMINI_API_KEY = prevGemini;
+  });
+
+  it("exposes discovery pipeline, provider status, image analysis fallback, and strict verification APIs without leaking secrets", async () => {
+    const prevGemini = process.env.GEMINI_API_KEY;
+    const prevOpenAI = process.env.OPENAI_API_KEY;
+    process.env.GEMINI_API_KEY = "secret-gemini-never-leak";
+    process.env.OPENAI_API_KEY = "secret-openai-never-leak";
+
+    const provRes = await providersStatusGet();
+    expect(provRes.status).toBe(200);
+    const provText = await provRes.text();
+    expect(provText).not.toContain("secret-gemini-never-leak");
+    expect(provText).not.toContain("secret-openai-never-leak");
+    const provJson = JSON.parse(provText);
+    expect(Array.isArray(provJson.providers)).toBe(true);
+
+    const discId = "test-disc-session-1";
+    const discRes = await discoverPost(
+      new Request("http://localhost/api/books/discover", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          discoveryId: discId,
+          barcode: "9780134685990",
+          format: "ISBN-13",
+        }),
+      })
+    );
+    expect(discRes.status).toBe(200);
+    const discJson = await discRes.json();
+    expect(discJson.lookupStatus).toBe("invalid_checksum");
+    expect(discJson.requiresPhotoFallback).toBe(true);
+
+    const statusRes = await discoveryStatusGet(
+      new Request(`http://localhost/api/books/discovery-status?id=${discId}`)
+    );
+    expect(statusRes.status).toBe(200);
+    const statusJson = await statusRes.json();
+    expect(statusJson.status).toBe("needs_photos");
+
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.OPENAI_API_KEY;
+    const analyzeRes = await analyzeImagesPost(
+      new Request("http://localhost/api/books/analyze-images", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          images: [{ pageType: "front_cover", base64Jpeg: "data:image/jpeg;base64,AAAA123456" }],
+        }),
+      })
+    );
+    expect(analyzeRes.status).toBe(200);
+    const analyzeJson = await analyzeRes.json();
+    expect(analyzeJson.freeOcrFallback).toBe(true);
+
+    const verifyRes = await verifyPost(
+      new Request("http://localhost/api/books/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          queriedIsbn13: "9788197340659",
+          candidates: [
+            {
+              metadata: {
+                isbn_13: "9780000000002",
+                isbn_10: null,
+                title: "Wrong ISBN Edition",
+                subtitle: null,
+                authors: ["Other"],
+                page_count: 100,
+                edition: null,
+                volume: null,
+                publisher_name: null,
+                publisher_year: null,
+                publisher_place: null,
+                subjects: [],
+                keywords: [],
+                description: null,
+                language: null,
+                cover_url: null,
+                metadata_source: "google_books",
+                field_sources: { title: "google_books" },
+                conflicts: [],
+              },
+            },
+          ],
+        }),
+      })
+    );
+    expect(verifyRes.status).toBe(200);
+    const verifyJson = await verifyRes.json();
+    expect(verifyJson.verified).toBe(false);
+    expect(verifyJson.rejected.length).toBe(1);
+
+    if (prevGemini !== undefined) process.env.GEMINI_API_KEY = prevGemini;
+    else delete process.env.GEMINI_API_KEY;
+    if (prevOpenAI !== undefined) process.env.OPENAI_API_KEY = prevOpenAI;
+    else delete process.env.OPENAI_API_KEY;
   });
 });

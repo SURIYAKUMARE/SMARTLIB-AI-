@@ -167,7 +167,7 @@ export async function POST(request: Request) {
   const price = entry.price.trim() ? Number(entry.price.trim()) : null;
 
   const { supabase } = auth.ctx;
-  const { data, error } = await supabase.rpc("save_book_copy_transaction", {
+  const baseRpcArgs = {
     p_accession_number: entry.accessionNumber.trim(),
     p_isbn_13: isbn13,
     p_isbn_10: isbn10,
@@ -218,7 +218,35 @@ export async function POST(request: Request) {
         (parsed.data.verificationStatus === "verified" && parsed.data.rawScannedBarcode?.trim())
     ),
     p_overwrite_existing: parsed.data.overwriteExisting,
-  });
+  };
+
+  const hasExtendedProvenance = Boolean(
+    parsed.data.fieldProvenance ||
+      parsed.data.sourceReferences ||
+      parsed.data.discoveryMethod
+  );
+
+  let { data, error } = await supabase.rpc(
+    "save_book_copy_transaction",
+    hasExtendedProvenance
+      ? {
+          ...baseRpcArgs,
+          ...(parsed.data.fieldProvenance
+            ? { p_field_provenance: parsed.data.fieldProvenance }
+            : {}),
+          ...(parsed.data.sourceReferences
+            ? { p_source_references: parsed.data.sourceReferences }
+            : {}),
+          ...(parsed.data.discoveryMethod
+            ? { p_discovery_method: parsed.data.discoveryMethod }
+            : {}),
+        }
+      : baseRpcArgs
+  );
+
+  if (error?.message?.includes("Could not find the function") && hasExtendedProvenance) {
+    ({ data, error } = await supabase.rpc("save_book_copy_transaction", baseRpcArgs));
+  }
 
   if (error) {
     if (error.message.includes("DUPLICATE_ACCESSION")) {
@@ -234,7 +262,7 @@ export async function POST(request: Request) {
       return NextResponse.json(
         {
           error:
-            "Please apply supabase/migrations/003_advanced_identification.sql in your Supabase SQL Editor to store OCR and expanded metadata sources.",
+            "Please apply supabase/migrations/004_discovery_engine.sql (and 003) in your Supabase SQL Editor to store expanded AI/Search/OCR metadata sources.",
           code: "MIGRATION_REQUIRED",
         },
         { status: 500 }
