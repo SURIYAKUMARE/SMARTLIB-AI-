@@ -10,12 +10,14 @@ export async function GET() {
 
   const [libraryRowRes, userRowRes, deptsRes, locsRes] = await Promise.all([
     supabase.from("user_settings").select("*").eq("scope", "library").maybeSingle(),
-    supabase
-      .from("user_settings")
-      .select("*")
-      .eq("scope", "user")
-      .eq("user_id", userId)
-      .maybeSingle(),
+    userId
+      ? supabase
+          .from("user_settings")
+          .select("*")
+          .eq("scope", "user")
+          .eq("user_id", userId)
+          .maybeSingle()
+      : Promise.resolve({ data: null }),
     supabase.from("departments").select("id, name, code, is_active").order("name"),
     supabase
       .from("library_locations")
@@ -172,24 +174,45 @@ export async function PATCH(request: Request) {
     userFields.session_defaults = body.session_defaults;
 
   if (Object.keys(userFields).length > 0) {
-    const { data: existingUser } = await supabase
-      .from("user_settings")
-      .select("id")
-      .eq("scope", "user")
-      .eq("user_id", userId)
-      .maybeSingle();
+    if (userId) {
+      const { data: existingUser } = await supabase
+        .from("user_settings")
+        .select("id")
+        .eq("scope", "user")
+        .eq("user_id", userId)
+        .maybeSingle();
 
-    if (existingUser) {
-      const { error } = await supabase
-        .from("user_settings")
-        .update(userFields)
-        .eq("id", existingUser.id);
-      if (error) return NextResponse.json({ error: error.message }, { status: 400 });
+      if (existingUser) {
+        const { error } = await supabase
+          .from("user_settings")
+          .update(userFields)
+          .eq("id", existingUser.id);
+        if (error) return NextResponse.json({ error: error.message }, { status: 400 });
+      } else {
+        const { error } = await supabase
+          .from("user_settings")
+          .insert({ scope: "user", user_id: userId, ...userFields });
+        if (error) return NextResponse.json({ error: error.message }, { status: 400 });
+      }
     } else {
-      const { error } = await supabase
+      const { data: existingLib } = await supabase
         .from("user_settings")
-        .insert({ scope: "user", user_id: userId, ...userFields });
-      if (error) return NextResponse.json({ error: error.message }, { status: 400 });
+        .select("id")
+        .eq("scope", "library")
+        .maybeSingle();
+
+      if (existingLib) {
+        const { error } = await supabase
+          .from("user_settings")
+          .update(userFields)
+          .eq("id", existingLib.id);
+        if (error) return NextResponse.json({ error: error.message }, { status: 400 });
+      } else {
+        const { error } = await supabase
+          .from("user_settings")
+          .insert({ scope: "library", ...userFields });
+        if (error) return NextResponse.json({ error: error.message }, { status: 400 });
+      }
     }
   }
 

@@ -15,7 +15,6 @@ import {
   BarChart3,
   Settings,
   Users,
-  LogOut,
   Menu,
   X,
   PanelLeftClose,
@@ -28,7 +27,6 @@ import {
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 import { useOnlineStatus } from "@/hooks/useOnlineStatus";
 import { useToast } from "@/components/ui/toast";
 import type { Profile } from "@/types";
@@ -85,15 +83,6 @@ export function AppShell({
   const visibleNavItems = NAV_ITEMS.filter(
     (item) => !item.adminOnly || user?.role === "administrator"
   );
-
-  const handleLogout = async () => {
-    const supabase = createSupabaseBrowserClient();
-    if (supabase) {
-      await supabase.auth.signOut();
-    }
-    router.push("/login");
-    router.refresh();
-  };
 
   const handleSync = async () => {
     const report = await syncNow();
@@ -177,29 +166,15 @@ export function AppShell({
 
         <div className="border-t border-slate-200 p-3">
           {!collapsed && user && (
-            <div className="mb-2.5 rounded-xl bg-slate-50 px-3 py-2">
+            <div className="rounded-xl bg-slate-50 px-3 py-2">
               <p className="truncate text-xs font-semibold text-[#0F172A]">
-                {user.full_name || user.email}
+                {user.full_name || "Library Workstation"}
               </p>
               <div className="mt-1 flex items-center justify-between gap-2">
-                <Badge variant={user.role === "administrator" ? "default" : "secondary"}>
-                  {user.role === "administrator" ? "Administrator" : "Librarian"}
-                </Badge>
+                <Badge variant="default">Direct Access</Badge>
               </div>
             </div>
           )}
-          <Button
-            variant="ghost"
-            onClick={handleLogout}
-            className={cn(
-              "w-full justify-start text-red-600 hover:bg-red-50 hover:text-red-700",
-              collapsed && "justify-center px-2"
-            )}
-            title="Logout"
-          >
-            <LogOut className="h-4 w-4 shrink-0" />
-            {!collapsed && <span>Logout</span>}
-          </Button>
         </div>
       </aside>
 
@@ -253,19 +228,10 @@ export function AppShell({
             </nav>
             <div className="border-t border-slate-200 p-4">
               {user && (
-                <div className="mb-3 text-xs text-[#64748B]">
-                  Signed in as <strong className="text-[#0F172A]">{user.email}</strong> (
-                  {user.role})
+                <div className="text-xs text-[#64748B]">
+                  Mode: <strong className="text-[#0F172A]">{user.full_name || "Library Workstation"}</strong>
                 </div>
               )}
-              <Button
-                variant="outline"
-                onClick={handleLogout}
-                className="w-full text-red-600 border-red-200 hover:bg-red-50"
-              >
-                <LogOut className="h-4 w-4" />
-                Logout
-              </Button>
             </div>
           </aside>
         </div>

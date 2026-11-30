@@ -7,7 +7,7 @@ export async function GET(request: Request) {
   const auth = await getAuthenticatedContext();
   if (!auth.ok) return auth.response;
 
-  const rate = checkRateLimit(`lookup:${auth.ctx.userId}`, 90, 60_000);
+  const rate = checkRateLimit(`lookup:${auth.ctx.userId ?? "workstation"}`, 90, 60_000);
   if (!rate.allowed) {
     return NextResponse.json(
       { error: "Too many lookup requests. Please wait a moment and try again." },

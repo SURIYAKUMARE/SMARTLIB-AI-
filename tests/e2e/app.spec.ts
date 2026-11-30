@@ -9,16 +9,17 @@ test.describe("SmartLib AI UI & Responsive Verification", () => {
     expect(body.app).toBe("SmartLib AI");
   });
 
-  test("login page renders cleanly on desktop and mobile without horizontal overflow", async ({
+  test("root redirects directly to dashboard without a login gate on desktop and mobile", async ({
     page,
   }) => {
     const pageErrors: string[] = [];
     page.on("pageerror", (err) => pageErrors.push(err.message));
 
-    await page.goto("/login");
-    await expect(page.getByRole("heading", { name: "SmartLib AI" })).toBeVisible();
-    await expect(page.getByLabel("Staff Email")).toBeVisible();
-    await expect(page.getByLabel("Password")).toBeVisible();
+    await page.goto("/");
+    await expect(page).toHaveURL(/\/dashboard$/);
+    await expect(
+      page.getByRole("heading", { name: /Library Digitization Overview/i })
+    ).toBeVisible();
 
     const overflow = await page.evaluate(
       () => document.documentElement.scrollWidth > window.innerWidth
@@ -95,11 +96,9 @@ test.describe("SmartLib AI UI & Responsive Verification", () => {
     await expect(accInput).toBeVisible();
     await expect(hwInput).toBeDisabled();
 
-    // Enter zero-padded Accession Number -> scanner unlocks
     await accInput.fill("000125");
     await expect(hwInput).toBeEnabled({ timeout: 5000 });
 
-    // Switch modes without losing Accession Number
     await page.getByRole("button", { name: /Manual Entry/i }).click();
     await expect(accInput).toHaveValue("000125");
 
@@ -107,7 +106,6 @@ test.describe("SmartLib AI UI & Responsive Verification", () => {
     await manualInput.fill("9780134685991");
     await page.getByRole("button", { name: /Fetch Book Details/i }).click();
 
-    // Verify book preview & 24-field form populated
     await expect(page.getByRole("heading", { name: "Effective Java" })).toBeVisible();
     await expect(page.getByLabel(/#1\s*Accession Number/i)).toHaveValue("000125");
     await expect(page.getByLabel(/#13\s*ISBN 13/i)).toHaveValue("9780134685991");

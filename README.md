@@ -23,7 +23,7 @@ Production full-stack library accessioning, dual barcode scanning, automated ISB
 
 ## Project Structure
 
-- `app/` — Next.js App Router pages (`/dashboard`, `/scan`, `/books`, `/books/[id]`, `/bulk-entry`, `/import`, `/export`, `/history`, `/scanner-test`, `/reports`, `/settings`, `/users`, `/login`, `/forgot-password`, `/reset-password`) and REST API routes (`app/api/`).
+- `app/` — Next.js App Router pages (`/dashboard`, `/scan`, `/books`, `/books/[id]`, `/bulk-entry`, `/import`, `/export`, `/history`, `/scanner-test`, `/reports`, `/settings`, `/users`) and REST API routes (`app/api/`). Direct workstation access opens straight to `/dashboard` without a login gate.
 - `components/` — Reusable UI primitives (`ui/`), layout (`AppShell.tsx`, `AuthenticatedPageShell.tsx`), scanners (`AccessionNumberInput.tsx`, `ScannerModeSelector.tsx`, `CameraScanner.tsx`, `HardwareScanner.tsx`, `ManualScanner.tsx`, `ScannerTest.tsx`), and book/Excel workflows (`BookDetailsForm.tsx`, `BookPreviewCard.tsx`, `BulkEntryPanel.tsx`, `ExcelImport.tsx`, `ExcelExport.tsx`).
 - `services/` — `isbnNormalizer.ts`, `barcodeValidator.ts`, `googleBooksService.ts`, `openLibraryService.ts`, `bookLookupService.ts`, `excelImportService.ts`, `excelExportService.ts`, `offlineSyncService.ts`.
 - `lib/` — Supabase SSR clients (`lib/supabase/`), auth & role helpers (`lib/auth/`), accession utilities (`lib/barcode/`), Excel constants/mappers (`lib/excel/`), validation (`lib/validation/`), and rate limiting.
@@ -45,11 +45,8 @@ npm install
 
 1. Create a free-tier project at [https://supabase.com](https://supabase.com).
 2. Open the **SQL Editor** in your Supabase dashboard and run:
-   - `supabase/migrations/001_initial_schema.sql`
-3. In **Authentication → URL Configuration**, add your local and production redirect URLs:
-   - `http://localhost:3000/auth/callback`
-   - `https://your-vercel-domain.vercel.app/auth/callback`
-4. Copy `.env.example` to `.env.local` and fill in your credentials:
+   - `supabase/migrations/001_initial_schema.sql` (and `supabase/migrations/002_direct_workstation_access.sql` if upgrading an earlier install)
+3. Copy `.env.example` to `.env.local` and fill in your credentials:
 
 ```env
 NEXT_PUBLIC_SUPABASE_URL=https://YOUR_PROJECT_REF.supabase.co
@@ -60,16 +57,13 @@ NEXT_PUBLIC_APP_URL=http://localhost:3000
 
 > **Note**: `GOOGLE_BOOKS_API_KEY` is optional (server-side only). `SUPABASE_SERVICE_ROLE_KEY` is also optional (server-side only) if you want administrators to create staff accounts directly from `/users` without visiting the Supabase Auth dashboard.
 
-### 3. Create Your First Administrator User
-
-- Start the dev server (`npm run dev`), visit `http://localhost:3000/login`, click **"Initial setup? Register staff account"**, and sign up.
-- The `handle_new_user()` trigger in `001_initial_schema.sql` automatically assigns the **Administrator** role to the first registered user and **Librarian** to subsequent staff sign-ups.
-
-### 4. Run Locally
+### 3. Run Locally
 
 ```bash
 npm run dev
 ```
+
+Open `http://localhost:3000` — it launches directly into the SmartLib AI Dashboard.
 
 ---
 

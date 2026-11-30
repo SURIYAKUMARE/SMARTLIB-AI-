@@ -1,14 +1,25 @@
 import { NextResponse } from "next/server";
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
-import { isSupabaseConfigured } from "@/lib/supabase/config";
+import { getSupabaseEnv, isSupabaseConfigured } from "@/lib/supabase/config";
 import type { Profile, UserRole } from "@/types";
 
 export interface AuthenticatedContext {
-  supabase: NonNullable<Awaited<ReturnType<typeof createSupabaseServerClient>>>;
-  userId: string;
+  supabase: SupabaseClient;
+  userId: string | null;
   email: string;
   profile: Profile;
 }
+
+const DEFAULT_WORKSTATION_PROFILE: Profile = {
+  id: "workstation-operator",
+  full_name: "Library Workstation",
+  email: "library@workstation.local",
+  role: "administrator",
+  is_active: true,
+  created_at: "2026-11-30T00:00:00Z",
+  updated_at: "2026-11-30T00:00:00Z",
+};
 
 export async function getAuthenticatedContext(): Promise<
   | { ok: true; ctx: AuthenticatedContext }
@@ -20,13 +31,17 @@ export async function getAuthenticatedContext(): Promise<
       status: 503,
       response: NextResponse.json(
         {
-          error: "Supabase is not configured. Add NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY.",
+          error:
+            "Supabase is not configured. Add NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY.",
           code: "SUPABASE_NOT_CONFIGURED",
         },
         { status: 503 }
       ),
     };
   }
+
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+  const { url } = getSupabaseEnv();
 
   const supabase = await createSupabaseServerClient();
   if (!supabase) {
@@ -42,61 +57,61 @@ export async function getAuthenticatedContext(): Promise<
 
   const {
     data: { user },
-    error: authError,
-  } = await supabase.auth.getUser();
+  } = await supabase.auth.getUser().catch(() => ({ data: { user: null } }));
 
-  if (authError || !user) {
+  if (user) {
+    const { data: profile } = await supabase
+      .from("profiles")
+      .select("*")
+      .eq("id", user.id)
+      .maybeSingle();
+
+    if (profile && !profile.is_active) {
+      return {
+        ok: false,
+        status: 403,
+        response: NextResponse.json(
+          {
+            error: "Your staff account has been deactivated. Contact an administrator.",
+            code: "ACCOUNT_INACTIVE",
+          },
+          { status: 403 }
+        ),
+      };
+    }
+
+    const resolvedProfile = (profile as Profile | null) ?? {
+      ...DEFAULT_WORKSTATION_PROFILE,
+      id: user.id,
+      email: user.email ?? DEFAULT_WORKSTATION_PROFILE.email,
+      full_name: user.email ?? DEFAULT_WORKSTATION_PROFILE.full_name,
+    };
+
     return {
-      ok: false,
-      status: 401,
-      response: NextResponse.json(
-        { error: "Authentication required. Please sign in.", code: "UNAUTHORIZED" },
-        { status: 401 }
-      ),
+      ok: true,
+      ctx: {
+        supabase,
+        userId: user.id,
+        email: user.email ?? resolvedProfile.email,
+        profile: resolvedProfile,
+      },
     };
   }
 
-  const { data: profile, error: profileError } = await supabase
-    .from("profiles")
-    .select("*")
-    .eq("id", user.id)
-    .single();
-
-  if (profileError || !profile) {
-    return {
-      ok: false,
-      status: 403,
-      response: NextResponse.json(
-        {
-          error: "Library staff profile not found. Contact an administrator.",
-          code: "PROFILE_MISSING",
-        },
-        { status: 403 }
-      ),
-    };
-  }
-
-  if (!profile.is_active) {
-    return {
-      ok: false,
-      status: 403,
-      response: NextResponse.json(
-        {
-          error: "Your staff account has been deactivated. Contact an administrator.",
-          code: "ACCOUNT_INACTIVE",
-        },
-        { status: 403 }
-      ),
-    };
-  }
+  // Direct workstation mode (no login wall): use server-side service role if configured, else server anon client
+  const activeClient: SupabaseClient = serviceRoleKey
+    ? createClient(url, serviceRoleKey, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      })
+    : supabase;
 
   return {
     ok: true,
     ctx: {
-      supabase,
-      userId: user.id,
-      email: user.email ?? profile.email,
-      profile: profile as Profile,
+      supabase: activeClient,
+      userId: null,
+      email: DEFAULT_WORKSTATION_PROFILE.email,
+      profile: DEFAULT_WORKSTATION_PROFILE,
     },
   };
 }
@@ -119,28 +134,34 @@ export function requireRole(
 
 export async function getOptionalServerSession(): Promise<{
   configured: boolean;
-  user: AuthenticatedContext["profile"] | null;
+  user: Profile;
 }> {
   if (!isSupabaseConfigured()) {
-    return { configured: false, user: null };
+    return { configured: false, user: DEFAULT_WORKSTATION_PROFILE };
   }
+
   const supabase = await createSupabaseServerClient();
-  if (!supabase) return { configured: false, user: null };
+  if (!supabase) {
+    return { configured: false, user: DEFAULT_WORKSTATION_PROFILE };
+  }
 
   const {
     data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) return { configured: true, user: null };
+  } = await supabase.auth.getUser().catch(() => ({ data: { user: null } }));
+
+  if (!user) {
+    return { configured: true, user: DEFAULT_WORKSTATION_PROFILE };
+  }
 
   const { data: profile } = await supabase
     .from("profiles")
     .select("*")
     .eq("id", user.id)
-    .single();
+    .maybeSingle();
 
-  if (!profile || !profile.is_active) {
-    return { configured: true, user: null };
+  if (profile && profile.is_active) {
+    return { configured: true, user: profile as Profile };
   }
 
-  return { configured: true, user: profile as Profile };
+  return { configured: true, user: DEFAULT_WORKSTATION_PROFILE };
 }
