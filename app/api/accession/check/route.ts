@@ -33,8 +33,11 @@ export async function GET(request: Request) {
     .maybeSingle();
 
   if (error) {
+    const cleanMsg = /<!doctype|<html/i.test(error.message)
+      ? "Received HTML instead of JSON from Supabase. Check that NEXT_PUBLIC_SUPABASE_URL is set to https://<project-ref>.supabase.co."
+      : error.message;
     return NextResponse.json(
-      { error: `Failed to verify Accession Number: ${error.message}` },
+      { error: `Failed to verify Accession Number: ${cleanMsg}` },
       { status: 500 }
     );
   }
