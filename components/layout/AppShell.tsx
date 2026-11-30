@@ -304,11 +304,12 @@ export function AppShell({
             <strong>Database Configuration Required:</strong> Add{" "}
             <code className="rounded bg-amber-100 px-1 py-0.5">NEXT_PUBLIC_SUPABASE_URL</code> and{" "}
             <code className="rounded bg-amber-100 px-1 py-0.5">NEXT_PUBLIC_SUPABASE_ANON_KEY</code>{" "}
-            in <code className="rounded bg-amber-100 px-1 py-0.5">.env.local</code> and apply{" "}
+            in <strong>Vercel → Project Settings → Environment Variables</strong> (or{" "}
+            <code className="rounded bg-amber-100 px-1 py-0.5">.env.local</code> locally), run{" "}
             <code className="rounded bg-amber-100 px-1 py-0.5">
               supabase/migrations/001_initial_schema.sql
             </code>{" "}
-            to enable authentication and persistent storage.
+            in Supabase SQL Editor, and redeploy.
           </div>
         )}
 

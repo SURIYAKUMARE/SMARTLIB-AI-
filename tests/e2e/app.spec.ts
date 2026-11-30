@@ -9,7 +9,7 @@ test.describe("SmartLib AI UI & Responsive Verification", () => {
     expect(body.app).toBe("SmartLib AI");
   });
 
-  test("root redirects directly to dashboard without a login gate on desktop and mobile", async ({
+  test("root and /login redirect directly to dashboard without a login gate on desktop and mobile", async ({
     page,
   }) => {
     const pageErrors: string[] = [];
@@ -20,6 +20,9 @@ test.describe("SmartLib AI UI & Responsive Verification", () => {
     await expect(
       page.getByRole("heading", { name: /Library Digitization Overview/i })
     ).toBeVisible();
+
+    await page.goto("/login");
+    await expect(page).toHaveURL(/\/dashboard$/);
 
     const overflow = await page.evaluate(
       () => document.documentElement.scrollWidth > window.innerWidth
