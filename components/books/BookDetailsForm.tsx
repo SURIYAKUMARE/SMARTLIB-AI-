@@ -101,6 +101,13 @@ function StatusPill({
       </Badge>
     );
   }
+  if (status === "not_applicable") {
+    return (
+      <Badge variant="secondary" className="text-[10px] px-1.5 py-0">
+        N/A
+      </Badge>
+    );
+  }
   if (status === "missing") {
     return (
       <Badge variant="warning" className="text-[10px] px-1.5 py-0">
@@ -124,6 +131,10 @@ const COMPACT_SOURCE_NAMES: Record<string, string> = {
   internet_archive: "Archive.org",
   library_of_congress: "LoC",
   crossref: "Crossref",
+  worldcat: "WorldCat",
+  isbndb: "ISBNdb",
+  publisher_site: "Publisher",
+  university_library: "University",
   google_search: "Google Web",
   gemini_research: "Gemini AI",
   openai_research: "OpenAI Web",
@@ -135,6 +146,15 @@ const COMPACT_SOURCE_NAMES: Record<string, string> = {
   manual: "Manual",
 };
 
+const OPTIONAL_NA_KEYS = new Set<keyof ExcelBookEntry>([
+  "subTitle",
+  "auth2",
+  "auth3",
+  "volume",
+  "billNumber",
+  "billDate",
+]);
+
 export function BookDetailsForm({
   entry,
   onChange,
@@ -143,6 +163,8 @@ export function BookDetailsForm({
   sourceReferences = [],
   conflicts = [],
   lowConfidenceFields = [],
+  notApplicableFields = [],
+  onToggleNotApplicable,
   extraAuthors = [],
   settings,
   verificationStatus,
@@ -164,6 +186,8 @@ export function BookDetailsForm({
   sourceReferences?: SourceReference[];
   conflicts?: MetadataConflict[];
   lowConfidenceFields?: string[];
+  notApplicableFields?: string[];
+  onToggleNotApplicable?: (fieldKey: keyof ExcelBookEntry) => void;
   extraAuthors?: string[];
   settings: LibrarySettings;
   verificationStatus: VerificationStatus;
@@ -214,6 +238,9 @@ export function BookDetailsForm({
     const rawVal = String(entry[meta.key] ?? "").trim();
     if (meta.conflictKey && conflictByKey.has(meta.conflictKey) && !manuallyEdited.has(meta.key)) {
       return "conflicting";
+    }
+    if (!rawVal && notApplicableFields.includes(meta.key)) {
+      return "not_applicable";
     }
     if (!rawVal) {
       return "missing";
@@ -342,7 +369,20 @@ export function BookDetailsForm({
                     {meta.excelLabel}
                     {meta.required && <span className="ml-0.5 text-[#DC2626]">*</span>}
                   </label>
-                  <StatusPill status={status} sourceLabel={sourceLabel} />
+                  <div className="flex items-center gap-1.5">
+                    {onToggleNotApplicable &&
+                      OPTIONAL_NA_KEYS.has(meta.key) &&
+                      !val.trim() && (
+                        <button
+                          type="button"
+                          onClick={() => onToggleNotApplicable(meta.key)}
+                          className="text-[10px] font-medium text-[#64748B] hover:text-[#065F46] underline cursor-pointer"
+                        >
+                          {notApplicableFields.includes(meta.key) ? "Mark Missing" : "Mark N/A"}
+                        </button>
+                      )}
+                    <StatusPill status={status} sourceLabel={sourceLabel} />
+                  </div>
                 </div>
 
                 {meta.key === "department" ? (
@@ -439,7 +479,7 @@ export function BookDetailsForm({
                         onClick={() => applyConflictChoice(meta, choice.value)}
                         className="rounded-lg border border-amber-300 bg-white px-2 py-1 text-[11px] font-medium text-amber-950 hover:bg-amber-100 cursor-pointer"
                       >
-                        {choice.source === "google_books" ? "Google" : "OpenLib"}:{" "}
+                        {COMPACT_SOURCE_NAMES[choice.source] ?? choice.source}:{" "}
                         <span className="font-semibold">{choice.value}</span>
                       </button>
                     ))}

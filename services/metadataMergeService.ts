@@ -25,7 +25,11 @@ const SOURCE_PRIORITY: Record<MetadataSource, number> = {
   openai_vision: 85,
   isbn_cache: 82,
   library_of_congress: 80,
+  worldcat: 79,
+  publisher_site: 78,
+  university_library: 77,
   open_library: 76,
+  isbndb: 75,
   crossref: 74,
   internet_archive: 72,
   google_books: 70,
@@ -59,27 +63,44 @@ function toDisplaySourceRefs(candidates: ProvenanceCandidate[]): SourceReference
   return refs;
 }
 
+import {
+  classifyEvidenceType,
+  hasAuthoritativeOrPhysicalBacking,
+} from "@/services/metadataVerifier";
+
 function buildFieldEntry(
   value: string,
   candidate: ProvenanceCandidate,
-  hasConflict: boolean
+  hasConflict: boolean,
+  allSupporting: Array<{ source: MetadataSource; sourceUrl?: string }>
 ): FieldProvenance {
   const src = candidate.metadata.metadata_source;
   const isOcr =
     src === "ocr" || src === "ocr_merged" || src === "gemini_vision" || src === "openai_vision";
+  const isAiResearch = src === "gemini_research" || src === "openai_research";
+  const backed = hasAuthoritativeOrPhysicalBacking(allSupporting);
+  const evidenceType =
+    isAiResearch && !backed
+      ? "ai_consensus_unverified"
+      : classifyEvidenceType(src, candidate.sourceUrl);
+
   return {
     value,
     sourceProvider: src,
     sourceUrl: candidate.sourceUrl,
     imageReference: candidate.imageReference,
     evidence: candidate.evidence,
-    verificationStatus: candidate.isVerifiedSource
-      ? "verified"
-      : isOcr
-        ? "ocr_extracted"
-        : candidate.sourceUrl
-          ? "evidence_backed"
-          : "needs_review",
+    evidenceType,
+    verificationStatus:
+      isAiResearch && !backed
+        ? "needs_review"
+        : candidate.isVerifiedSource
+          ? "verified"
+          : isOcr
+            ? "ocr_extracted"
+            : candidate.sourceUrl
+              ? "evidence_backed"
+              : "needs_review",
     conflictStatus: hasConflict ? "conflicting" : "none",
     retrievedAt: candidate.retrievedAt ?? new Date().toISOString(),
   };
@@ -122,6 +143,11 @@ export function aggregateDiscoveryMetadata(
     }
   }
 
+  const allSupporting = valid.map((v) => ({
+    source: v.metadata.metadata_source,
+    sourceUrl: v.sourceUrl,
+  }));
+
   const fieldProvenance: Record<string, FieldProvenance> = {};
   const assignProv = (fieldKey: string, val?: string | number | null) => {
     if (val === undefined || val === null || String(val).trim() === "") return;
@@ -130,7 +156,8 @@ export function aggregateDiscoveryMetadata(
     fieldProvenance[fieldKey] = buildFieldEntry(
       String(val),
       cand,
-      conflictFields.has(fieldKey)
+      conflictFields.has(fieldKey),
+      allSupporting
     );
   };
 

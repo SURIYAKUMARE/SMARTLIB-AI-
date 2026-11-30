@@ -23,6 +23,7 @@ const imageSchema = z.object({
     "back_cover",
     "title_page",
     "copyright_page",
+    "table_of_contents",
     "last_page",
     "purchase_invoice",
   ]),

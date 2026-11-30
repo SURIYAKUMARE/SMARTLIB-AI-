@@ -83,8 +83,16 @@ const CORE_CAPTURE_CARDS: CoreCardMeta[] = [
 ];
 
 const EXTRA_PAGE_OPTIONS: Array<{ value: OcrPageType; label: string }> = [
+  { value: "table_of_contents", label: "Table of Contents" },
   { value: "last_page", label: "Last Numbered Page" },
   { value: "purchase_invoice", label: "Purchase Invoice" },
+];
+
+const OCR_LANGUAGE_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: "eng", label: "English" },
+  { value: "eng+tam", label: "Tamil + English" },
+  { value: "eng+hin", label: "Hindi + English" },
+  { value: "eng+tam+hin", label: "English + Tamil + Hindi" },
 ];
 
 const VERDICT_BADGE: Record<
@@ -100,12 +108,14 @@ const VERDICT_BADGE: Record<
 export function BookPhotoScanner({
   initialCaptureMode,
   showFallbackNotice = true,
+  requestedSlot,
   onApplyExtraction,
   onSearchWithExtracted,
   onSelectOnlineCandidate,
 }: {
   initialCaptureMode?: "camera" | "upload";
   showFallbackNotice?: boolean;
+  requestedSlot?: OcrPageType | null;
   onApplyExtraction: (result: OcrExtractionResult) => void;
   onSearchWithExtracted: (query: string, type: "title" | "author" | "isbn") => void;
   onSelectOnlineCandidate?: (
@@ -115,7 +125,18 @@ export function BookPhotoScanner({
 }) {
   const [photos, setPhotos] = React.useState<PhotoSlotItem[]>([]);
   const [extraPageType, setExtraPageType] = React.useState<OcrPageType>("last_page");
+  const [ocrLanguage, setOcrLanguage] = React.useState<string>("eng");
   const [croppingId, setCroppingId] = React.useState<string | null>(null);
+
+  React.useEffect(() => {
+    if (
+      requestedSlot === "last_page" ||
+      requestedSlot === "purchase_invoice" ||
+      requestedSlot === "table_of_contents"
+    ) {
+      setExtraPageType(requestedSlot);
+    }
+  }, [requestedSlot]);
 
   // Live Camera Modal State (smartphone rear + laptop webcam)
   const [cameraModalPageType, setCameraModalPageType] = React.useState<OcrPageType | null>(null);
@@ -354,7 +375,7 @@ export function BookPhotoScanner({
 
     try {
       const { createWorker } = await import("tesseract.js");
-      worker = await createWorker("eng", 1, {
+      worker = await createWorker(ocrLanguage, 1, {
         logger: (m) => {
           if (typeof m.progress === "number") {
             setOcrProgress(Math.round(m.progress * 100));
@@ -701,6 +722,18 @@ export function BookPhotoScanner({
 
         <div className="flex flex-wrap items-center gap-2">
           <Select
+            aria-label="OCR Book Language"
+            value={ocrLanguage}
+            onChange={(e) => setOcrLanguage(e.target.value)}
+            className="h-9 text-xs w-44"
+          >
+            {OCR_LANGUAGE_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                Script: {opt.label}
+              </option>
+            ))}
+          </Select>
+          <Select
             aria-label="Additional page type"
             value={extraPageType}
             onChange={(e) => setExtraPageType(e.target.value as OcrPageType)}
@@ -741,10 +774,15 @@ export function BookPhotoScanner({
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
         {CORE_CAPTURE_CARDS.map((card) => {
           const item = photoForSlot(card.pageType);
+          const isRequested = requestedSlot === card.pageType;
           return (
             <div
               key={card.pageType}
-              className="rounded-xl border border-slate-200 bg-slate-50/60 p-3 flex flex-col justify-between gap-3"
+              className={`rounded-xl border p-3 flex flex-col justify-between gap-3 ${
+                isRequested
+                  ? "border-emerald-500 ring-2 ring-emerald-200 bg-emerald-50/40"
+                  : "border-slate-200 bg-slate-50/60"
+              }`}
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-[#0F172A]">{card.title}</span>
@@ -802,17 +840,30 @@ export function BookPhotoScanner({
         })}
       </div>
 
-      {/* Extra Added Images (e.g. Last Numbered Page, Purchase Invoice) */}
-      {photos.filter((p) => p.pageType === "last_page" || p.pageType === "purchase_invoice")
-        .length > 0 && (
+      {/* Extra Added Images (Table of Contents, Last Numbered Page, Purchase Invoice) */}
+      {photos.filter(
+        (p) =>
+          p.pageType === "table_of_contents" ||
+          p.pageType === "last_page" ||
+          p.pageType === "purchase_invoice"
+      ).length > 0 && (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
           {photos
-            .filter((p) => p.pageType === "last_page" || p.pageType === "purchase_invoice")
+            .filter(
+              (p) =>
+                p.pageType === "table_of_contents" ||
+                p.pageType === "last_page" ||
+                p.pageType === "purchase_invoice"
+            )
             .map((p) => (
               <div key={p.id} className="rounded-xl border border-slate-200 bg-slate-50/60 p-3 space-y-2">
                 <div className="flex items-center justify-between">
                   <Badge variant="info" className="text-[10px]">
-                    {p.pageType === "purchase_invoice" ? "Purchase Invoice" : "Last Page"}
+                    {p.pageType === "purchase_invoice"
+                      ? "Purchase Invoice"
+                      : p.pageType === "table_of_contents"
+                        ? "Table of Contents"
+                        : "Last Page"}
                   </Badge>
                 </div>
                 {renderPhotoControls(p, false)}

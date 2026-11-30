@@ -9,9 +9,15 @@ export interface ServerAiConfig {
   openaiModel: string;
   googleSearchApiKey: string;
   googleSearchEngineId: string;
+  isbndbApiKey: string;
+  worldcatApiKey: string;
   enableGeminiSearch: boolean;
   enableOpenaiSearch: boolean;
   enableGoogleSearch: boolean;
+  enableIsbndb: boolean;
+  enableWorldcat: boolean;
+  maxFieldResearchQueries: number;
+  researchTimeoutMs: number;
 }
 
 function parseBoolEnv(val: string | undefined, defaultVal: boolean): boolean {
@@ -24,6 +30,8 @@ function parseBoolEnv(val: string | undefined, defaultVal: boolean): boolean {
  * NEVER import this module from a `"use client"` file.
  */
 export function getServerAiConfig(): ServerAiConfig {
+  const maxQ = Number(process.env.MAX_FIELD_RESEARCH_QUERIES ?? 4);
+  const timeoutMs = Number(process.env.RESEARCH_TIMEOUT_MS ?? 18000);
   return {
     googleBooksApiKey: process.env.GOOGLE_BOOKS_API_KEY?.trim() || "",
     geminiApiKey: process.env.GEMINI_API_KEY?.trim() || "",
@@ -32,9 +40,16 @@ export function getServerAiConfig(): ServerAiConfig {
     openaiModel: process.env.OPENAI_MODEL?.trim() || "gpt-4o-mini",
     googleSearchApiKey: process.env.GOOGLE_SEARCH_API_KEY?.trim() || "",
     googleSearchEngineId: process.env.GOOGLE_SEARCH_ENGINE_ID?.trim() || "",
+    isbndbApiKey: process.env.ISBNDB_API_KEY?.trim() || "",
+    worldcatApiKey: process.env.WORLDCAT_API_KEY?.trim() || "",
     enableGeminiSearch: parseBoolEnv(process.env.ENABLE_GEMINI_SEARCH, true),
     enableOpenaiSearch: parseBoolEnv(process.env.ENABLE_OPENAI_SEARCH, false),
     enableGoogleSearch: parseBoolEnv(process.env.ENABLE_GOOGLE_SEARCH, true),
+    enableIsbndb: parseBoolEnv(process.env.ENABLE_ISBNDB, false),
+    enableWorldcat: parseBoolEnv(process.env.ENABLE_WORLDCAT, true),
+    maxFieldResearchQueries: Number.isFinite(maxQ) && maxQ > 0 ? Math.min(8, maxQ) : 4,
+    researchTimeoutMs:
+      Number.isFinite(timeoutMs) && timeoutMs >= 3000 ? Math.min(45000, timeoutMs) : 18000,
   };
 }
 
@@ -306,6 +321,44 @@ export async function buildProviderAvailabilityList(
       note: cfg.openaiApiKey
         ? `Responses API web_search (${cfg.openaiModel})`
         : "Set OPENAI_API_KEY and ENABLE_OPENAI_SEARCH=true",
+    },
+    {
+      provider: "worldcat",
+      label: "OCLC WorldCat",
+      configured: Boolean(cfg.worldcatApiKey),
+      enabled: cfg.enableWorldcat,
+      billable: false,
+      requiresAdminApproval: false,
+      state: !cfg.enableWorldcat
+        ? "disabled"
+        : !cfg.worldcatApiKey
+          ? "missing_key"
+          : "ready",
+      dailyUsed: 0,
+      dailyLimit: 500,
+      note: cfg.worldcatApiKey
+        ? "WorldCat Metadata/Discovery API configured"
+        : "Optional WORLDCAT_API_KEY not set (using LoC/OpenLibrary/Crossref)",
+    },
+    {
+      provider: "isbndb",
+      label: "ISBNdb Book Database",
+      configured: Boolean(cfg.isbndbApiKey),
+      enabled: cfg.enableIsbndb,
+      billable: true,
+      requiresAdminApproval: true,
+      state: !cfg.enableIsbndb
+        ? "disabled"
+        : !cfg.isbndbApiKey
+          ? "missing_key"
+          : !paidAllowed
+            ? "admin_approval_required"
+            : "ready",
+      dailyUsed: 0,
+      dailyLimit: policy.dailyPaidRequestLimit,
+      note: cfg.isbndbApiKey
+        ? "ISBNdb API v2 configured"
+        : "Optional paid ISBNdb API key not set",
     },
     {
       provider: "ocr",

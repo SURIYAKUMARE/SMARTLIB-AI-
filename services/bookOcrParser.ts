@@ -97,8 +97,22 @@ function extractPageCount(pages: OcrPageInput[]): OcrFieldResult | undefined {
     }
   }
 
-  // 2. Check explicit "412 pages" / "412 pp." in other pages
+  // 2. Check separately numbered sections like "xvi + 412 p." or explicit "412 pages" / "412 pp."
   for (const page of pages) {
+    const romanPlus = page.text.match(
+      /\b[ivxlcdm]+\s*(?:\+|,|and)\s*(\d{2,4})\s*(?:pages|pp\.?|p\.)\b/i
+    );
+    if (romanPlus?.[1]) {
+      const val = Number(romanPlus[1]);
+      if (val >= 10 && val <= 4000) {
+        return {
+          value: String(val),
+          confidence: toConfidenceLevel(page.confidence, -5),
+          sourcePage: page.pageType,
+        };
+      }
+    }
+
     const match = page.text.match(/\b(\d{2,4})\s*(?:pages|pp\.?)\b/i);
     if (match?.[1]) {
       const val = Number(match[1]);
@@ -279,13 +293,15 @@ function extractTitleSubtitleAndAuthors(pages: OcrPageInput[]): {
     }
 
     if (authors.length === 0) {
-      const byMatch = page.text.match(/(?:^|\n)\s*(?:By|Author[s]?|Edited\s+by)\s*[:\s]+([^\n\r]{3,120})/i);
+      const byMatch = page.text.match(
+        /(?:^|\n)\s*(?:By|Author[s]?|Edited\s+by|ஆசிரியர்|लेखक|संपादक)\s*[:\s]+([^\n\r]{3,120})/iu
+      );
       if (byMatch?.[1]) {
         authors = normalizeTextList(
           byMatch[1]
             .split(/,|&|\band\b/i)
             .map((s) => s.trim())
-            .filter((s) => s.length >= 3 && s.length <= 60)
+            .filter((s) => s.length >= 2 && s.length <= 60)
         );
         authorsConfidence = toConfidenceLevel(page.confidence);
       } else if (lines.length >= 2) {
@@ -293,7 +309,7 @@ function extractTitleSubtitleAndAuthors(pages: OcrPageInput[]): {
           (l, idx) =>
             idx > 0 &&
             idx <= 3 &&
-            /^[A-Z][a-zA-Z.\s]+(?:,\s*[A-Z][a-zA-Z.\s]+)*$/.test(l) &&
+            /^[A-Z][\p{L}.\s]+(?:,\s*[A-Z][\p{L}.\s]+)*$/u.test(l) &&
             !/(Edition|Press|Publishing|Publishers|University|India|Delhi|London|New York)/i.test(l)
         );
         if (candidateLine) {
@@ -398,6 +414,7 @@ function extractSubjectsAndKeywords(pages: OcrPageInput[]): {
 } {
   const ordered = [
     ...pages.filter((p) => p.pageType === "copyright_page"),
+    ...pages.filter((p) => p.pageType === "table_of_contents"),
     ...pages.filter((p) => p.pageType === "back_cover"),
   ];
 

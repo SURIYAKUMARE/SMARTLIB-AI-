@@ -17,6 +17,16 @@ import { aggregateDiscoveryMetadata } from "@/services/metadataMergeService";
 import { computeLaplacianSharpness } from "@/lib/ocr/imagePreprocess";
 import { DiscoveryProgressPanel } from "@/components/scanner/DiscoveryProgressPanel";
 import { BookPhotoScanner } from "@/components/scanner/BookPhotoScanner";
+import { DataCompletionDashboard } from "@/components/books/DataCompletionDashboard";
+import { researchMissingBookFields } from "@/services/fieldResearchService";
+import { lookupWorldCatByIsbn } from "@/services/worldCatService";
+import { lookupIsbndbByIsbn } from "@/services/isbndbService";
+import {
+  computeDataCompletionSummary,
+  diagnoseMissingFieldsAndPhotoHints,
+} from "@/services/missingFieldAssistant";
+import { parseOcrBookPages } from "@/services/bookOcrParser";
+import { createEmptyExcelBookEntry } from "@/lib/excel/constants";
 import type { SupabaseClient } from "@supabase/supabase-js";
 
 function createEngineMockSupabase(options: {
@@ -90,9 +100,13 @@ describe("Intelligent Multi-Source Book Discovery Engine", () => {
     delete process.env.GOOGLE_SEARCH_ENGINE_ID;
     delete process.env.GEMINI_API_KEY;
     delete process.env.OPENAI_API_KEY;
+    delete process.env.ISBNDB_API_KEY;
+    delete process.env.WORLDCAT_API_KEY;
     process.env.ENABLE_GOOGLE_SEARCH = "true";
     process.env.ENABLE_GEMINI_SEARCH = "true";
     process.env.ENABLE_OPENAI_SEARCH = "false";
+    process.env.ENABLE_ISBNDB = "false";
+    process.env.ENABLE_WORLDCAT = "true";
   });
 
   afterEach(() => {
@@ -492,5 +506,308 @@ describe("Intelligent Multi-Source Book Discovery Engine", () => {
     expect(screen.getByText("Requested")).toBeInTheDocument();
     expect(screen.getByText("Title Page")).toBeInTheDocument();
     expect(screen.getByText("Copyright Page")).toBeInTheDocument();
+  });
+
+  it("handles optional WorldCat & ISBNdb adapters gracefully when unconfigured and parses valid ISBN matches", async () => {
+    const unconfWc = await lookupWorldCatByIsbn("9780134685991");
+    expect(unconfWc.status).toBe("unavailable");
+
+    const unconfIsbndb = await lookupIsbndbByIsbn("9780134685991");
+    expect(unconfIsbndb.status).toBe("skipped");
+
+    process.env.WORLDCAT_API_KEY = "mock-worldcat-token";
+    process.env.ENABLE_ISBNDB = "true";
+    process.env.ISBNDB_API_KEY = "mock-isbndb-key";
+
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("discovery.api.oclc.org")) {
+        return new Response(
+          JSON.stringify({
+            bibRecords: [
+              {
+                identifier: { oclcNumber: "1029076689", isbns: ["9780134685991"] },
+                title: { mainTitles: [{ text: "Effective Java" }] },
+                contributor: { creators: [{ firstName: { text: "Joshua" }, secondName: { text: "Bloch" } }] },
+                publisher: { publisherName: { text: "Addison-Wesley" }, publicationPlace: "Boston" },
+                date: { publicationDate: "2018" },
+                edition: { statement: "3rd Edition" },
+                subjects: [{ subjectName: { text: "Java (Computer program language)" } }],
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (url.includes("api2.isbndb.com")) {
+        return new Response(
+          JSON.stringify({
+            book: {
+              title: "Effective Java",
+              isbn13: "9780134685991",
+              authors: ["Joshua Bloch"],
+              publisher: "Addison-Wesley",
+              date_published: "2018",
+              edition: "3rd",
+              pages: 416,
+              subjects: ["Computer Programming"],
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    const wcFound = await lookupWorldCatByIsbn("9780134685991", "0134685997");
+    expect(wcFound.status).toBe("found");
+    expect(wcFound.metadata?.publisher_place).toBe("Boston");
+    expect(wcFound.sourceReferences[0]?.url).toContain("worldcat.org/oclc/1029076689");
+
+    const isbndbFound = await lookupIsbndbByIsbn("9780134685991", "0134685997");
+    expect(isbndbFound.status).toBe("found");
+    expect(isbndbFound.metadata?.page_count).toBe(416);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("enriches missing fields via field-level research while rejecting edition mismatches", async () => {
+    const { client } = createEngineMockSupabase({ aiMode: "free", advancedApproved: false });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("googleapis.com/books/v1/volumes?q=isbn")) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                volumeInfo: {
+                  title: "Engineering Mathematics",
+                  authors: ["B.S. Grewal"],
+                  publisher: "Khanna Publishers",
+                  publishedDate: "2020",
+                  pageCount: 1128,
+                  industryIdentifiers: [{ type: "ISBN_13", identifier: "9788197340659" }],
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("openlibrary.org/isbn/")) {
+        return new Response(
+          JSON.stringify({
+            title: "Engineering Mathematics",
+            publishers: ["Khanna Publishers"],
+            publish_places: ["New Delhi"],
+            publish_date: "2020",
+            number_of_pages: 1128,
+            edition_name: "2nd Edition",
+            isbn_13: ["9788197340659"],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("openlibrary.org/api/books")) {
+        return new Response(
+          JSON.stringify({
+            "ISBN:9788197340659": {
+              title: "Engineering Mathematics",
+              authors: [{ name: "B.S. Grewal" }],
+              publishers: [{ name: "Khanna Publishers" }],
+              publish_places: [{ name: "New Delhi" }],
+              publish_date: "2020",
+              number_of_pages: 1128,
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    const result = await researchMissingBookFields({
+      isbn13: "9788197340659",
+      title: "Engineering Mathematics",
+      authors: ["B.S. Grewal"],
+      publisherName: "Khanna Publishers",
+      edition: "44th Edition",
+      missingFields: ["page_count", "publisher_place"],
+      existingMetadata: {
+        isbn_13: "9788197340659",
+        isbn_10: null,
+        title: "Engineering Mathematics",
+        subtitle: null,
+        authors: ["B.S. Grewal"],
+        page_count: null,
+        edition: "44th Edition",
+        volume: null,
+        publisher_name: "Khanna Publishers",
+        publisher_year: "2020",
+        publisher_place: null,
+        language: "en",
+        subjects: [],
+        keywords: [],
+        cover_url: null,
+        description: null,
+        metadata_source: "local_db",
+        field_sources: { title: "local_db" },
+        conflicts: [],
+      },
+      supabase: client,
+    });
+
+    expect(result.foundNewFields).toBe(true);
+    expect(result.mergedMetadata?.page_count).toBe(1128);
+    expect(result.rejectedMismatches.some((r) => r.source === "open_library")).toBe(true);
+    expect(result.mergedMetadata?.publisher_place).toBeNull();
+  });
+
+  it("marks AI-model-only consensus (Gemini + OpenAI without photo or authoritative source) as needs_review", () => {
+    const merged = aggregateDiscoveryMetadata([
+      {
+        metadata: {
+          isbn_13: "9788197340659",
+          isbn_10: null,
+          title: "Discrete Mathematics",
+          subtitle: null,
+          authors: ["T. Veerarajan"],
+          page_count: 512,
+          edition: "3rd",
+          volume: null,
+          publisher_name: "McGraw Hill India",
+          publisher_year: "2021",
+          publisher_place: "New Delhi",
+          language: "en",
+          subjects: ["Mathematics"],
+          keywords: ["Discrete Mathematics"],
+          cover_url: null,
+          description: null,
+          metadata_source: "gemini_research",
+          field_sources: {
+            title: "gemini_research",
+            authors: "gemini_research",
+            page_count: "gemini_research",
+          },
+          conflicts: [],
+        },
+      },
+      {
+        metadata: {
+          isbn_13: "9788197340659",
+          isbn_10: null,
+          title: "Discrete Mathematics",
+          subtitle: null,
+          authors: ["T. Veerarajan"],
+          page_count: 512,
+          edition: "3rd",
+          volume: null,
+          publisher_name: "McGraw Hill India",
+          publisher_year: "2021",
+          publisher_place: "New Delhi",
+          language: "en",
+          subjects: ["Mathematics"],
+          keywords: ["Discrete Mathematics"],
+          cover_url: null,
+          description: null,
+          metadata_source: "openai_research",
+          field_sources: {
+            title: "openai_research",
+            authors: "openai_research",
+          },
+          conflicts: [],
+        },
+      },
+    ]);
+
+    expect(merged.fieldProvenance.title?.evidenceType).toBe("ai_consensus_unverified");
+    expect(merged.fieldProvenance.title?.verificationStatus).toBe("needs_review");
+    expect(merged.fieldProvenance.page_count?.verificationStatus).toBe("needs_review");
+  });
+
+  it("computes Data Completion Dashboard metrics accurately with Not Applicable fields and targeted photo hints", () => {
+    const entry = createEmptyExcelBookEntry("000250");
+    entry.title = "Operating System Concepts";
+    entry.author1 = "Abraham Silberschatz";
+    entry.isbn13 = "9781119800361";
+    entry.publisherName = "Wiley";
+    entry.department = "Computer Science";
+    entry.location = "Rack A1";
+    entry.bookType = "Book";
+    entry.state = "Good";
+
+    const recs = diagnoseMissingFieldsAndPhotoHints(entry, ["subTitle", "auth2", "auth3", "volume"]);
+    expect(recs.some((r) => r.recommendedPhoto === "copyright_page")).toBe(true);
+    expect(recs.some((r) => r.recommendedPhoto === "last_page")).toBe(true);
+    expect(recs.some((r) => r.recommendedPhoto === "purchase_invoice")).toBe(true);
+
+    const summary = computeDataCompletionSummary({
+      entry,
+      fieldSources: {
+        title: "google_books",
+        authors: "google_books",
+        isbn_13: "local_db",
+        publisher_name: "open_library",
+      },
+      verificationStatus: "verified",
+      notApplicableFields: ["subTitle", "auth2", "auth3", "volume"],
+    });
+
+    expect(summary.totalFields).toBe(24);
+    expect(summary.notApplicableCount).toBe(4);
+    expect(summary.applicableFieldsCount).toBe(20);
+    expect(summary.autoRetrievedCount).toBe(4);
+
+    render(
+      <DataCompletionDashboard
+        entry={entry}
+        fieldSources={{
+          title: "google_books",
+          authors: "google_books",
+          isbn_13: "local_db",
+          publisher_name: "open_library",
+        }}
+        verificationStatus="verified"
+        notApplicableFields={["subTitle", "auth2", "auth3", "volume"]}
+        onFindMissingDetails={vi.fn()}
+        onDeepResearch={vi.fn()}
+        onRequestPhotoCapture={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText("Data Completion Dashboard (24 Excel Fields)")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Find Missing Details/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Deep Research/i })).toBeInTheDocument();
+    expect(screen.getByText(/Intelligent Missing Field Assistant/i)).toBeInTheDocument();
+  });
+
+  it("extracts Tamil/Hindi author labels, table_of_contents subjects, and separately numbered roman+arabic pages", () => {
+    const parsed = parseOcrBookPages([
+      {
+        pageType: "title_page",
+        text: "அறிவியல் தமிழ்\nஆசிரியர்: மு. வரதராசன்",
+        confidence: 88,
+        rotationApplied: 0,
+      },
+      {
+        pageType: "copyright_page",
+        text: "Published by: பாரி நிலையம்\nChennai\nCopyright © 2021\nxvi + 412 pages",
+        confidence: 86,
+        rotationApplied: 0,
+      },
+      {
+        pageType: "table_of_contents",
+        text: "Subjects: Tamil Literature, History of Tamil",
+        confidence: 84,
+        rotationApplied: 0,
+      },
+    ]);
+
+    expect(parsed.title?.value).toBe("அறிவியல் தமிழ்");
+    expect(parsed.authors[0]).toContain("மு. வரதராசன்");
+    expect(parsed.pageCount?.value).toBe("412");
+    expect(parsed.subjectName?.value).toBe("Tamil Literature");
+    expect(parsed.keywords).toContain("History of Tamil");
   });
 });

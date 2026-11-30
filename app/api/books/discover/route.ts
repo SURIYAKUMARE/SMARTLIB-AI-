@@ -15,6 +15,7 @@ const discoverSchema = z.object({
   discoveryId: z.string().trim().max(80).optional(),
   barcode: z.string().trim().min(1).max(120).optional(),
   format: z.string().trim().max(32).nullable().optional(),
+  deepMode: z.boolean().optional().default(false),
 });
 
 export async function POST(request: Request) {
@@ -80,6 +81,7 @@ export async function POST(request: Request) {
       supabase: auth.ctx.supabase,
       actorId: auth.ctx.userId,
       discoveryId,
+      deepMode: parsed.data.deepMode,
       signal: request.signal,
     });
     return NextResponse.json(result);
@@ -103,6 +105,7 @@ export async function POST(request: Request) {
           supabase: auth.ctx.supabase,
           actorId: auth.ctx.userId,
           discoveryId,
+          deepMode: parsed.data.deepMode,
           signal: request.signal,
           onProgress: (snap: DiscoverySessionSnapshot) => {
             writeEvent({ type: "progress", snapshot: snap });

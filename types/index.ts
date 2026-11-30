@@ -17,6 +17,10 @@ export type MetadataSource =
   | "internet_archive"
   | "library_of_congress"
   | "crossref"
+  | "worldcat"
+  | "isbndb"
+  | "publisher_site"
+  | "university_library"
   | "google_search"
   | "gemini_research"
   | "openai_research"
@@ -46,6 +50,7 @@ export type DiscoveryStageKey =
   | "google_search"
   | "gemini_research"
   | "openai_research"
+  | "field_research"
   | "book_photo_scanner"
   | "ocr"
   | "secondary_search"
@@ -63,12 +68,22 @@ export interface DiscoveryStageStatus {
   completedAt?: string;
 }
 
+export type FieldEvidenceType =
+  | "physical_photo"
+  | "authoritative_catalogue"
+  | "publisher_record"
+  | "retailer_listing"
+  | "ai_grounded_citation"
+  | "ai_consensus_unverified"
+  | "manual";
+
 export interface FieldProvenance {
   value: string;
   sourceProvider: MetadataSource | "manual";
   sourceUrl?: string;
   imageReference?: string;
   evidence?: string;
+  evidenceType?: FieldEvidenceType;
   verificationStatus:
     | "verified"
     | "evidence_backed"
@@ -78,6 +93,26 @@ export interface FieldProvenance {
     | "manual";
   conflictStatus: "none" | "conflicting" | "resolved";
   retrievedAt: string;
+}
+
+export interface MissingFieldRecommendation {
+  fieldKey: string;
+  colNum: number;
+  label: string;
+  recommendedPhoto?: OcrPageType;
+  actionHint: string;
+}
+
+export interface DataCompletionSummary {
+  totalFields: number;
+  autoRetrievedCount: number;
+  verifiedCount: number;
+  manualCount: number;
+  missingCount: number;
+  notApplicableCount: number;
+  applicableFieldsCount: number;
+  completionPercentage: number;
+  recommendations: MissingFieldRecommendation[];
 }
 
 export interface SourceReference {
@@ -146,6 +181,7 @@ export type FieldStatus =
   | "verified"
   | "manual"
   | "missing"
+  | "not_applicable"
   | "conflicting"
   | "low_confidence";
 
@@ -165,6 +201,7 @@ export type OcrPageType =
   | "back_cover"
   | "title_page"
   | "copyright_page"
+  | "table_of_contents"
   | "last_page"
   | "purchase_invoice";
 
@@ -257,6 +294,7 @@ export interface CopyOverrides {
   subject_name?: string | null;
   keyword?: string | null;
   extra_authors?: string[] | null;
+  not_applicable_fields?: string[] | null;
 }
 
 export interface BookCopyRecord {
@@ -343,6 +381,7 @@ export interface NormalizedBookMetadata {
   field_sources: Record<string, MetadataSource | "manual">;
   conflicts: MetadataConflict[];
   lowConfidenceFields?: string[];
+  notApplicableFields?: string[];
   fieldProvenance?: Record<string, FieldProvenance>;
   sourceUrls?: SourceReference[];
 }

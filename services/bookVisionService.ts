@@ -63,13 +63,15 @@ function buildVisionPrompt(images: VisionImageInput[], ocrTextHint?: string): st
   const labels = images.map((img, i) => `Image ${i + 1}: ${img.pageType}`).join(", ");
   return [
     "Read ONLY clearly visible printed text from these physical book photographs for college library cataloguing.",
+    "Books may be printed in English, Tamil, Hindi, or multilingual scripts — read visible titles/authors faithfully in the printed script.",
     `Uploaded images: ${labels}.`,
     ocrTextHint ? `Supplementary client OCR text:\n${ocrTextHint}` : "",
     "RULES:",
     "1. Return ONLY valid JSON.",
     "2. Read only visible text; never guess unreadable/missing fields (set to null or []).",
     "3. Put cover/back printed retail price into detectedMrp ONLY; fill invoicePrice/billNumber/billDate ONLY if a purchase_invoice image exists.",
-    "4. List any inferred (not directly printed verbatim, e.g. inferred subject) field keys inside inferredFields, and blurry/ambiguous fields inside uncertainFields.",
+    "4. If page numbers show separate front-matter and main Arabic text (e.g., xvi + 412), put the main numbered page integer in pageCount.",
+    "5. List any inferred (not directly printed verbatim, e.g. inferred subject from table_of_contents) field keys inside inferredFields, and blurry/ambiguous fields inside uncertainFields.",
     "Keys: { title, subtitle, authors, isbn, printedBarcode, publisherName, publisherYear, publisherPlace, edition, volume, pageCount, callNumber, subjectName, keywords, detectedMrp, invoicePrice, billNumber, billDate, inferredFields, uncertainFields }",
   ]
     .filter(Boolean)

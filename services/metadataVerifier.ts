@@ -1,5 +1,7 @@
 import type {
   EditionMatchVerdict,
+  FieldEvidenceType,
+  MetadataSource,
   NormalizedBookMetadata,
   SecondarySearchCandidate,
   SourceReference,
@@ -105,6 +107,30 @@ function tokenOverlapRatio(a?: string | null, b?: string | null): number {
   return hits / Math.max(sa.size, sb.size);
 }
 
+const EDITION_NOISE = /\b(?:edition|ed\.?|revised|rev\.?|printing|reprint|international|indian|student)\b/gi;
+const WORD_ORDINALS: Record<string, string> = {
+  first: "1",
+  second: "2",
+  third: "3",
+  fourth: "4",
+  fifth: "5",
+  sixth: "6",
+  seventh: "7",
+  eighth: "8",
+  ninth: "9",
+  tenth: "10",
+};
+
+function normalizeEditionCore(val?: string | null): string {
+  if (!val) return "";
+  let s = val.toLowerCase().replace(EDITION_NOISE, " ").replace(/\s+/g, " ").trim();
+  for (const [word, num] of Object.entries(WORD_ORDINALS)) {
+    s = s.replace(new RegExp(`\\b${word}\\b`, "g"), num);
+  }
+  s = s.replace(/\b(\d+)(?:st|nd|rd|th)\b/g, "$1").trim();
+  return s || val.toLowerCase().trim();
+}
+
 export interface CapturedBookReference {
   title?: string | null;
   authors?: string[];
@@ -163,8 +189,13 @@ export function evaluateEditionMatch(
   }
 
   if (captured.edition && candidate.edition) {
-    const edOverlap = tokenOverlapRatio(captured.edition, candidate.edition);
-    if (edOverlap > 0) {
+    const capEd = normalizeEditionCore(captured.edition);
+    const candEd = normalizeEditionCore(candidate.edition);
+    const capTokens = capEd.split(/\s+/).filter(Boolean);
+    const candTokens = new Set(candEd.split(/\s+/).filter(Boolean));
+    const edMatches =
+      capEd === candEd || capTokens.some((tok) => candTokens.has(tok));
+    if (edMatches) {
       matchReasons.push(`Edition aligns (${candidate.edition})`);
     } else {
       mismatchReasons.push(
@@ -198,4 +229,75 @@ export function evaluateEditionMatch(
     mismatchReasons,
     sourceUrl,
   };
+}
+
+const AUTHORITATIVE_URL_HOSTS = [
+  /loc\.gov/i,
+  /openlibrary\.org/i,
+  /worldcat\.org/i,
+  /isbn\.gov\.in/i,
+  /crossref\.org/i,
+  /archive\.org/i,
+  /books\.google\./i,
+  /\.edu(?:\.|$)/i,
+  /\.ac\.in(?:\.|$)/i,
+  /\.gov(?:\.|$)/i,
+];
+
+const RETAILER_URL_HOSTS = [/amazon\./i, /flipkart\./i, /abebooks\./i, /bookdepository\./i];
+
+export function classifyEvidenceType(
+  source: MetadataSource,
+  sourceUrl?: string
+): FieldEvidenceType {
+  if (
+    source === "ocr" ||
+    source === "ocr_merged" ||
+    source === "gemini_vision" ||
+    source === "openai_vision"
+  ) {
+    return "physical_photo";
+  }
+  if (source === "manual") return "manual";
+  if (
+    source === "local_db" ||
+    source === "library_of_congress" ||
+    source === "worldcat" ||
+    source === "open_library" ||
+    source === "crossref" ||
+    source === "internet_archive" ||
+    source === "university_library"
+  ) {
+    return "authoritative_catalogue";
+  }
+  if (source === "publisher_site" || source === "isbndb" || source === "google_books") {
+    return "publisher_record";
+  }
+  if (sourceUrl) {
+    if (AUTHORITATIVE_URL_HOSTS.some((rx) => rx.test(sourceUrl))) {
+      return "authoritative_catalogue";
+    }
+    if (RETAILER_URL_HOSTS.some((rx) => rx.test(sourceUrl))) {
+      return "retailer_listing";
+    }
+  }
+  return "ai_grounded_citation";
+}
+
+/**
+ * Section 6 enforcement: Agreement between AI models alone (Gemini + OpenAI without a physical
+ * book photo or authoritative catalogue/publisher evidence) is NOT sufficient to auto-verify.
+ */
+export function hasAuthoritativeOrPhysicalBacking(
+  sources: Array<{ source: MetadataSource; sourceUrl?: string }>
+): boolean {
+  return sources.some((s) => {
+    const kind = classifyEvidenceType(s.source, s.sourceUrl);
+    return (
+      kind === "physical_photo" ||
+      kind === "authoritative_catalogue" ||
+      kind === "publisher_record" ||
+      kind === "manual"
+    );
+  });
 }

@@ -13,6 +13,7 @@ import { ManualScanner } from "@/components/scanner/ManualScanner";
 import { BookPreviewCard } from "@/components/books/BookPreviewCard";
 import { BookDetailsForm } from "@/components/books/BookDetailsForm";
 import { BookNotFoundPanel } from "@/components/books/BookNotFoundPanel";
+import { DataCompletionDashboard } from "@/components/books/DataCompletionDashboard";
 import { DiscoveryProgressPanel } from "@/components/scanner/DiscoveryProgressPanel";
 import { useToast } from "@/components/ui/toast";
 import { useOnlineStatus } from "@/hooks/useOnlineStatus";
@@ -40,6 +41,7 @@ import type {
   MetadataSource,
   NormalizedBookMetadata,
   OcrExtractionResult,
+  OcrPageType,
   ProviderStatus,
   ScannerMode,
   SecondarySearchCandidate,
@@ -155,6 +157,10 @@ export function ScanBookWorkspace({
   const discoverAbortRef = React.useRef<AbortController | null>(null);
   const [conflicts, setConflicts] = React.useState<MetadataConflict[]>([]);
   const [lowConfidenceFields, setLowConfidenceFields] = React.useState<string[]>([]);
+  const [notApplicableFields, setNotApplicableFields] = React.useState<string[]>([]);
+  const [researchingMissing, setResearchingMissing] = React.useState(false);
+  const [deepResearching, setDeepResearching] = React.useState(false);
+  const [requestedPhotoSlot, setRequestedPhotoSlot] = React.useState<OcrPageType | null>(null);
   const [lastMetadata, setLastMetadata] = React.useState<NormalizedBookMetadata | null>(null);
   const [existingCopiesCount, setExistingCopiesCount] = React.useState(0);
   const [verificationStatus, setVerificationStatus] =
@@ -451,7 +457,7 @@ export function ScanBookWorkspace({
   );
 
   const handleBarcodeCaptured = React.useCallback(
-    async (rawBarcode: string, hintedFormat?: BarcodeFormat) => {
+    async (rawBarcode: string, hintedFormat?: BarcodeFormat, deepMode = false) => {
       if (!isScannerUnlocked) {
         toast({
           title: "Accession Number Required",
@@ -460,6 +466,7 @@ export function ScanBookWorkspace({
         });
         return;
       }
+      if (deepMode) setDeepResearching(true);
 
       const localValidation = validateBarcode(rawBarcode, hintedFormat);
       onStatsUpdate?.((s) => ({ ...s, totalScanned: s.totalScanned + 1 }));
@@ -574,6 +581,7 @@ export function ScanBookWorkspace({
             discoveryId: discId,
             barcode: localValidation.rawBarcode,
             format: localValidation.format,
+            deepMode,
           }),
           signal: abortCtrl.signal,
           cache: "no-store",
@@ -825,6 +833,7 @@ export function ScanBookWorkspace({
         });
       } finally {
         setLookupLoading(false);
+        setDeepResearching(false);
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -853,10 +862,149 @@ export function ScanBookWorkspace({
       }).catch(() => {});
     }
     setLookupLoading(false);
+    setDeepResearching(false);
     setDiscoveryStages((prev) =>
       prev.map((st) => (st.state === "searching" ? { ...st, state: "skipped", message: "Stopped" } : st))
     );
   }, [activeDiscoveryId]);
+
+  const handleToggleNotApplicable = React.useCallback((fieldKey: keyof ExcelBookEntry) => {
+    setNotApplicableFields((prev) =>
+      prev.includes(fieldKey) ? prev.filter((k) => k !== fieldKey) : [...prev, fieldKey]
+    );
+  }, []);
+
+  const handleFindMissingDetails = React.useCallback(
+    async (missingLabels: string[], deepMode = false) => {
+      if (!isOnline) {
+        toast({
+          title: "Offline Mode",
+          description: "Online field research requires an active internet connection.",
+          variant: "warning",
+        });
+        return;
+      }
+
+      if (!entry.title.trim() && !entry.isbn13.trim()) {
+        toast({
+          title: "Title or ISBN Needed",
+          description: "Enter Title/ISBN or scan cover photos first so targeted research knows what book to verify.",
+          variant: "warning",
+        });
+        return;
+      }
+
+      if (deepMode) setDeepResearching(true);
+      else setResearchingMissing(true);
+
+      try {
+        const res = await fetch("/api/books/research-fields", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            isbn13: entry.isbn13.trim() || null,
+            isbn10: isbn10 || null,
+            title: entry.title.trim() || null,
+            subtitle: entry.subTitle.trim() || null,
+            authors: [entry.author1, entry.auth2, entry.auth3, ...extraAuthors]
+              .map((a) => a.trim())
+              .filter(Boolean),
+            publisherName: entry.publisherName.trim() || null,
+            publisherYear: entry.publisherYear.trim() || null,
+            publisherPlace: entry.publisherPlace.trim() || null,
+            edition: entry.edition.trim() || null,
+            volume: entry.volume.trim() || null,
+            pageCount: entry.page.trim() ? Number(entry.page.trim()) || null : null,
+            subjectName: entry.subjectName.trim() || null,
+            missingFields: missingLabels.length > 0 ? missingLabels : ["Page", "Publisher Year", "Publisher Place", "Edition", "Subject Name"],
+            deepMode,
+            existingMetadata: lastMetadata,
+          }),
+        });
+
+        const data = (await res.json()) as {
+          foundNewFields?: boolean;
+          mergedMetadata?: NormalizedBookMetadata | null;
+          fieldProvenance?: Record<string, FieldProvenance>;
+          sourceReferences?: SourceReference[];
+          rejectedMismatches?: Array<{ source: MetadataSource; reason: string }>;
+          error?: string;
+        };
+
+        if (!res.ok) {
+          toast({
+            title: "Field Research Failed",
+            description: data.error ?? `HTTP ${res.status}`,
+            variant: "error",
+          });
+          return;
+        }
+
+        const m = data.mergedMetadata;
+        if (m) {
+          setEntry((prev) => ({
+            ...prev,
+            title: prev.title.trim() || m.title || prev.title,
+            subTitle: prev.subTitle.trim() || m.subtitle || prev.subTitle,
+            author1: prev.author1.trim() || m.authors?.[0] || prev.author1,
+            auth2: prev.auth2.trim() || m.authors?.[1] || prev.auth2,
+            auth3: prev.auth3.trim() || m.authors?.[2] || prev.auth3,
+            page: prev.page.trim() || (m.page_count ? String(m.page_count) : prev.page),
+            edition: prev.edition.trim() || m.edition || prev.edition,
+            volume: prev.volume.trim() || m.volume || prev.volume,
+            publisherName: prev.publisherName.trim() || m.publisher_name || prev.publisherName,
+            publisherYear: prev.publisherYear.trim() || m.publisher_year || prev.publisherYear,
+            publisherPlace: prev.publisherPlace.trim() || m.publisher_place || prev.publisherPlace,
+            subjectName: prev.subjectName.trim() || m.subjects?.[0] || prev.subjectName,
+            keyword:
+              prev.keyword.trim() ||
+              (m.keywords?.length ? m.keywords.join(", ") : prev.keyword),
+          }));
+          setFieldSources((prev) => ({ ...m.field_sources, ...prev }));
+          if (data.fieldProvenance) {
+            setFieldProvenance((prev) => ({ ...data.fieldProvenance, ...prev }));
+          }
+          if (data.sourceReferences?.length) {
+            setSourceReferences((prev) => [...prev, ...data.sourceReferences!]);
+          }
+          if (m.conflicts?.length) {
+            setConflicts(m.conflicts);
+          }
+          setLastMetadata(m);
+        }
+
+        toast({
+          title: data.foundNewFields
+            ? "Missing Fields Updated"
+            : "No Additional Verified Fields Found",
+          description: data.foundNewFields
+            ? "Verified same-edition bibliographic details have been filled in blank columns."
+            : data.rejectedMismatches?.length
+              ? "Skipped mismatched edition candidates to protect accuracy. Try capturing the targeted photo suggested below."
+              : "Capture the targeted book page recommended in the Missing Field Assistant below.",
+          variant: data.foundNewFields ? "success" : "info",
+        });
+      } catch {
+        toast({
+          title: "Network Error",
+          description: "Could not complete field-level research.",
+          variant: "error",
+        });
+      } finally {
+        setResearchingMissing(false);
+        setDeepResearching(false);
+      }
+    },
+    [entry, extraAuthors, isOnline, isbn10, lastMetadata, toast]
+  );
+
+  const handleDeepResearch = React.useCallback(() => {
+    if (rawScannedBarcode?.trim()) {
+      void handleBarcodeCaptured(rawScannedBarcode, detectedFormat ?? undefined, true);
+    } else {
+      void handleFindMissingDetails([], true);
+    }
+  }, [detectedFormat, handleBarcodeCaptured, handleFindMissingDetails, rawScannedBarcode]);
 
   const resetForNextBook = React.useCallback(
     (advanceAccession: boolean) => {
@@ -868,6 +1016,7 @@ export function ScanBookWorkspace({
       setAccessionNumber(nextAcc);
       setShowForm(false);
       setNotFoundState(null);
+      setRequestedPhotoSlot(null);
       setDiscoveryStages([]);
       setActiveDiscoveryId(null);
       setSourceReferences([]);
@@ -878,6 +1027,7 @@ export function ScanBookWorkspace({
       setLinkBarcodeMapping(false);
       setConflicts([]);
       setLowConfidenceFields([]);
+      setNotApplicableFields([]);
       setLastMetadata(null);
       setFormErrors({});
       setCoverUrl(null);
@@ -1001,6 +1151,7 @@ export function ScanBookWorkspace({
             fieldProvenance,
             sourceReferences,
             discoveryMethod,
+            notApplicableFields,
             rawScannedBarcode: overridePayload?.customBarcode ?? rawScannedBarcode,
             detectedFormat: overridePayload?.customFormat ?? detectedFormat,
             scannerMode: isBulkMode ? "bulk" : scannerMode,
@@ -1078,6 +1229,7 @@ export function ScanBookWorkspace({
       language,
       linkBarcodeMapping,
       metadataSource,
+      notApplicableFields,
       onStatsUpdate,
       rawScannedBarcode,
       refreshPendingCount,
@@ -1299,6 +1451,7 @@ export function ScanBookWorkspace({
           providerStatuses={notFoundState.providerStatuses}
           warnings={notFoundState.warnings}
           autoOpenPhotoFallback={notFoundState.autoOpenPhotoFallback}
+          requestedPhotoSlot={requestedPhotoSlot}
           onRetrySearch={() =>
             void handleBarcodeCaptured(notFoundState.rawBarcode, notFoundState.detectedFormat)
           }
@@ -1328,7 +1481,7 @@ export function ScanBookWorkspace({
         />
       )}
 
-      {/* Step 4: Book Preview + Complete 24-Field Editable Form */}
+      {/* Step 4: Book Preview + Data Completion Dashboard + 24-Field Editable Form */}
       {showForm && (
         <div className="space-y-4">
           <BookPreviewCard
@@ -1337,6 +1490,30 @@ export function ScanBookWorkspace({
             metadataSource={metadataSource}
             verificationStatus={verificationStatus}
             existingCopiesCount={existingCopiesCount}
+          />
+
+          <DataCompletionDashboard
+            entry={entry}
+            fieldSources={fieldSources}
+            fieldProvenance={fieldProvenance}
+            verificationStatus={verificationStatus}
+            notApplicableFields={notApplicableFields}
+            researchingMissing={researchingMissing}
+            deepResearching={deepResearching}
+            onFindMissingDetails={(labels) => void handleFindMissingDetails(labels, false)}
+            onDeepResearch={handleDeepResearch}
+            onRequestPhotoCapture={(pageType) => {
+              setRequestedPhotoSlot(pageType);
+              setNotFoundState((prev) => ({
+                rawBarcode: prev?.rawBarcode ?? rawScannedBarcode ?? "",
+                detectedFormat: prev?.detectedFormat ?? detectedFormat ?? "UNKNOWN",
+                isIsbn: prev?.isIsbn ?? false,
+                lookupStatus: prev?.lookupStatus ?? "incomplete_metadata",
+                providerStatuses: prev?.providerStatuses ?? [],
+                warnings: prev?.warnings ?? [],
+                autoOpenPhotoFallback: true,
+              }));
+            }}
           />
 
           <BookDetailsForm
@@ -1350,6 +1527,8 @@ export function ScanBookWorkspace({
             sourceReferences={sourceReferences}
             conflicts={conflicts}
             lowConfidenceFields={lowConfidenceFields}
+            notApplicableFields={notApplicableFields}
+            onToggleNotApplicable={handleToggleNotApplicable}
             extraAuthors={extraAuthors}
             settings={settings}
             verificationStatus={verificationStatus}

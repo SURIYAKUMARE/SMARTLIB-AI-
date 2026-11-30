@@ -131,6 +131,9 @@ test.describe("SmartLib AI UI & Responsive Verification", () => {
     await page.getByRole("button", { name: /Fetch Book Details/i }).click();
 
     await expect(page.getByRole("heading", { name: "Effective Java" })).toBeVisible();
+    await expect(page.getByText("Data Completion Dashboard (24 Excel Fields)")).toBeVisible();
+    await expect(page.getByRole("button", { name: /Find Missing Details/i })).toBeVisible();
+    await expect(page.getByRole("button", { name: /Deep Research/i })).toBeVisible();
     await expect(page.getByLabel(/#1\s*Accession Number/i)).toHaveValue("000125");
     await expect(page.getByLabel(/#13\s*ISBN 13/i)).toHaveValue("9780134685991");
     await expect(page.getByRole("button", { name: /Save and Scan Next/i })).toBeVisible();
@@ -246,8 +249,12 @@ test.describe("SmartLib AI UI & Responsive Verification", () => {
     await expect(
       page.getByRole("heading", { name: /AI Book Photo Scanner/i })
     ).toBeVisible();
+    await expect(page.getByLabel("OCR Book Language")).toBeVisible();
     await expect(page.getByText("Front Cover", { exact: true })).toBeVisible();
     await expect(page.getByText("Back Cover", { exact: true })).toBeVisible();
+    await expect(
+      page.getByLabel("Additional page type").locator('option[value="table_of_contents"]')
+    ).toHaveText(/Table of Contents/i);
     await expect(page.getByRole("button", { name: /^Camera$/i }).first()).toBeVisible();
 
     const overflow = await page.evaluate(

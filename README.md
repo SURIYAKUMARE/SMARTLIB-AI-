@@ -11,11 +11,12 @@ Production full-stack library accessioning, dual barcode scanning, automated ISB
    - **Barcode Machine (HID Keyboard-Wedge)**: Supports wired USB, 2.4GHz wireless USB, USB OTG, and Bluetooth HID scanners with configurable `Enter`, `Tab`, or manual submit suffixes.
    - **Phone Camera / Webcam**: Real-time camera scanning via `@zxing/browser` and `MediaDevices` API with rear-camera preference, camera switching, torch/flashlight toggle (when supported), autofocus, sound/haptics, barcode image upload, and automatic camera resource cleanup.
    - **Manual Entry**: Type or paste ISBN-10, ISBN-13, or library barcodes.
-3. **Intelligent Multi-Source Book Discovery Engine (Levels 1 → 5 + Photo Search)**:
+3. **Maximum Book Information Retrieval Engine (Levels 1 → 5 + Field-Level Research + Photo Search)**:
    - Validates ISBN-10 / ISBN-13 checksums, preserves raw scanned barcodes verbatim even on checksum failure, and distinguishes `invalid_checksum`, `not_found`, `api_auth_error`, `api_quota_exceeded`, `network_error`, `incomplete_metadata`, and `non_isbn_unmapped`.
-   - **5-Level Automatic Pipeline**: **Level 1 Local DB (`barcode_mappings`, verified `books`, `isbn_cache`) → Level 2 Google Books & Open Library (+ LoC, Crossref, Internet Archive) → Level 3 Google Web Search (`GOOGLE_SEARCH_API_KEY`) → Level 4 Gemini AI Google Search Grounding → Level 5 OpenAI Responses `web_search` (Administrator-approved Advanced AI Mode only)**.
-   - **Automatic Photo Capture + Mandatory Secondary Online Search**: Automatically activates when barcode lookup fails (`Front Cover`, `Back Cover`, `Title Page`, `Copyright Page`), supports smartphone rear camera & laptop webcam, crop, rotation, Laplacian blur detection, compression, free `tesseract.js` OCR (+ optional Gemini/OpenAI Vision), and automatically runs a secondary online edition-verified search using extracted metadata.
-   - Tracks per-field provenance (`sourceProvider`, `sourceUrl`, `evidence`, `verificationStatus`, `conflictStatus`, timestamp), never confuses printed cover MRP with library purchase price, and permanently teaches `barcode_mappings` on save.
+   - **5-Level Automatic Pipeline + Pluggable Adapters**: **Level 1 Local DB (`barcode_mappings`, verified `books`, `isbn_cache`) → Level 2 Google Books & Open Library (+ Library of Congress, Crossref, Internet Archive, and optional WorldCat `WORLDCAT_API_KEY` / ISBNdb `ISBNDB_API_KEY`) → Level 3 Google Web Search (`GOOGLE_SEARCH_API_KEY`) → Level 4 Gemini AI Google Search Grounding → Level 5 OpenAI Responses `web_search` (Administrator-approved Advanced AI Mode only)**.
+   - **Field-Level Research (`POST /api/books/research-fields`)**: Automatically continues researching unresolved bibliographic fields (`publisher_year`, `page_count`, `publisher_place`, `edition`, `volume`, `subjects`) within configurable budgets (`MAX_FIELD_RESEARCH_QUERIES`, `RESEARCH_TIMEOUT_MS`), merging only same-edition verified matches and flagging AI-model-only agreement without physical photo or authoritative evidence as `ai_consensus_unverified` (`needs_review`).
+   - **Multilingual Book Photo Capture + Secondary Online Search**: Automatically activates when barcode lookup fails (`Front Cover`, `Back Cover`, `Title Page`, `Copyright Page`, plus `Table of Contents`, `Last Numbered Page`, and `Purchase Invoice`), supports smartphone rear camera & laptop webcam, crop, rotation, Laplacian blur detection, compression, multilingual `tesseract.js` OCR (`English`, `Tamil + English`, `Hindi + English`, `English + Tamil + Hindi`) + optional Gemini/OpenAI Vision, Roman+Arabic preface/page extraction, and automatic secondary online edition-verified search.
+   - **Data Completion Dashboard & Intelligent Missing Field Assistant**: Tracks `Total Excel`, `Auto-Retrieved`, `Verified`, `Manual Filled`, `Missing`, `Not Applicable (N/A)`, and `Completion %` across all 24 Excel columns, recommends only the single minimal photo page needed for unresolved fields, and provides **Find Missing Details** and **Deep Research** controls while permanently teaching `barcode_mappings` on save.
 4. **Exact 24-Field Excel Form & Export**:
    - Populates and verifies all 24 exact columns matching `templates/book template.xlsx` (`book template.xlsx`), leaving unavailable fields blank (never fabricating Call Numbers, Editions, Volumes, Publisher Places, or Purchase Prices).
    - Saves atomically via PostgreSQL RPC `save_book_copy_transaction`, supports **Save and Scan Next** with Accession Number auto-increment, **Bulk Entry** session defaults, **Offline Draft Queue** via IndexedDB, **Excel Import**, and **Exact Original Template Excel Export**.
@@ -25,8 +26,8 @@ Production full-stack library accessioning, dual barcode scanning, automated ISB
 ## Project Structure
 
 - `app/` — Next.js App Router pages (`/dashboard`, `/scan`, `/books`, `/books/[id]`, `/bulk-entry`, `/import`, `/export`, `/history`, `/scanner-test`, `/reports`, `/settings`, `/users`) and REST API routes (`app/api/`). Direct workstation access opens straight to `/dashboard` without a login gate.
-- `components/` — Reusable UI primitives (`ui/`), layout (`AppShell.tsx`, `AuthenticatedPageShell.tsx`), scanners (`AccessionNumberInput.tsx`, `ScannerModeSelector.tsx`, `CameraScanner.tsx`, `HardwareScanner.tsx`, `ManualScanner.tsx`, `ScannerTest.tsx`), and book/Excel workflows (`BookDetailsForm.tsx`, `BookPreviewCard.tsx`, `BulkEntryPanel.tsx`, `ExcelImport.tsx`, `ExcelExport.tsx`).
-- `services/` — `bookDiscoveryEngine.ts`, `isbnValidator.ts`, `searchQueryGenerator.ts`, `googleBooksService.ts`, `openLibraryService.ts`, `googleSearchService.ts`, `geminiResearchService.ts`, `openAIResearchService.ts`, `bookVisionService.ts`, `ocrService.ts`, `metadataMergeService.ts`, `metadataVerifier.ts`, `bookLookupService.ts`, `excelImportService.ts`, `excelExportService.ts`, `offlineSyncService.ts`.
+- `components/` — Reusable UI primitives (`ui/`), layout (`AppShell.tsx`, `AuthenticatedPageShell.tsx`), scanners (`AccessionNumberInput.tsx`, `ScannerModeSelector.tsx`, `CameraScanner.tsx`, `HardwareScanner.tsx`, `ManualScanner.tsx`, `DiscoveryProgressPanel.tsx`, `BookPhotoScanner.tsx`, `ScannerTest.tsx`), and book/Excel workflows (`BookDetailsForm.tsx`, `BookPreviewCard.tsx`, `DataCompletionDashboard.tsx`, `BulkEntryPanel.tsx`, `ExcelImport.tsx`, `ExcelExport.tsx`).
+- `services/` — `bookDiscoveryEngine.ts`, `fieldResearchService.ts`, `missingFieldAssistant.ts`, `worldCatService.ts`, `isbndbService.ts`, `providers/providerAdapter.ts`, `isbnValidator.ts`, `searchQueryGenerator.ts`, `googleBooksService.ts`, `openLibraryService.ts`, `googleSearchService.ts`, `geminiResearchService.ts`, `openAIResearchService.ts`, `bookVisionService.ts`, `ocrService.ts`, `metadataMergeService.ts`, `metadataVerifier.ts`, `bookLookupService.ts`, `excelImportService.ts`, `excelExportService.ts`, `offlineSyncService.ts`.
 - `lib/` — Supabase SSR clients (`lib/supabase/`), auth & role helpers (`lib/auth/`), accession utilities (`lib/barcode/`), Excel constants/mappers (`lib/excel/`), validation (`lib/validation/`), and rate limiting.
 - `templates/book template.xlsx` — Preserved original 24-column Excel template (`Sheet1`, `Sheet2`, `Sheet3`, blank Row 1, headers on Row 2).
 - `supabase/migrations/001_initial_schema.sql` — Complete PostgreSQL schema, indexes, triggers, transactional save RPC, Row Level Security policies, and initial department/location defaults.
@@ -50,6 +51,7 @@ npm install
    - `supabase/migrations/002_direct_workstation_access.sql` (if upgrading an earlier install)
    - `supabase/migrations/003_advanced_identification.sql`
    - `supabase/migrations/004_discovery_engine.sql` (adds Google Search / Gemini / OpenAI sources, per-field provenance, Free vs Advanced AI Mode governance, and usage logs)
+   - `supabase/migrations/005_maximum_retrieval_engine.sql` (adds WorldCat / ISBNdb / Publisher / University Library sources and `not_applicable_fields` columns)
 3. Copy `.env.example` to `.env.local` and fill in your credentials:
 
 ```env
@@ -65,6 +67,12 @@ GOOGLE_SEARCH_ENGINE_ID=
 ENABLE_GEMINI_SEARCH=true
 ENABLE_OPENAI_SEARCH=false
 ENABLE_GOOGLE_SEARCH=true
+ISBNDB_API_KEY=
+ENABLE_ISBNDB=false
+WORLDCAT_API_KEY=
+ENABLE_WORLDCAT=true
+MAX_FIELD_RESEARCH_QUERIES=4
+RESEARCH_TIMEOUT_MS=18000
 NEXT_PUBLIC_APP_URL=http://localhost:3000
 ```
 

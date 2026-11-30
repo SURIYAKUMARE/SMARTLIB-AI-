@@ -73,3 +73,50 @@ export function generateSecondaryBookQueries(input: SecondaryBookQueryInput): st
 
   return Array.from(new Set(queries)).slice(0, 6);
 }
+
+export interface FieldResearchQueryInput {
+  isbn13?: string | null;
+  title?: string | null;
+  author?: string | null;
+  publisher?: string | null;
+  edition?: string | null;
+  missingFields: string[];
+}
+
+/**
+ * Generates targeted queries specifically for unresolved bibliographic fields (Section 2).
+ */
+export function generateFieldLevelQueries(input: FieldResearchQueryInput): string[] {
+  const title = input.title?.trim() || "";
+  const author = input.author?.trim() || "";
+  const publisher = input.publisher?.trim() || "";
+  const edition = input.edition?.trim() || "";
+  const isbn = input.isbn13?.trim() || "";
+  const missing = new Set(input.missingFields.map((m) => m.toLowerCase()));
+
+  const queries: string[] = [];
+
+  if (title && author && publisher) {
+    queries.push(`"${title}" "${author}" "${publisher}"`);
+  }
+  if ((missing.has("publisheryear") || missing.has("publisher year")) && (isbn || title)) {
+    queries.push(`${isbn || `"${title}"`} publication year copyright`);
+  }
+  if ((missing.has("page") || missing.has("pagecount") || missing.has("pages")) && title) {
+    queries.push(`"${title}" ${edition ? `"${edition}"` : ""} pages page count`);
+  }
+  if ((missing.has("publisherplace") || missing.has("publisher place")) && title) {
+    queries.push(`"${title}" ${publisher ? `"${publisher}"` : ""} publisher city place`);
+  }
+  if ((missing.has("subjectname") || missing.has("subject") || missing.has("callnumber")) && title) {
+    queries.push(`"${title}" ${author ? `"${author}"` : ""} subject Dewey classification`);
+  }
+  if (missing.has("volume") && title) {
+    queries.push(`"${title}" ${isbn} volume`);
+  }
+  if (isbn) {
+    queries.push(`"${isbn}" worldcat OR isbn.gov.in OR bowker OR publisher`);
+  }
+
+  return Array.from(new Set(queries)).slice(0, 6);
+}

@@ -211,6 +211,7 @@ export async function POST(request: Request) {
       publisher_place: entry.publisherPlace.trim() || null,
       subject_name: entry.subjectName.trim() || null,
       keyword: entry.keyword.trim() || null,
+      not_applicable_fields: parsed.data.notApplicableFields ?? [],
     },
     p_verification_status: parsed.data.verificationStatus,
     p_link_barcode_mapping: Boolean(

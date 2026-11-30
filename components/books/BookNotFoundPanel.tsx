@@ -22,6 +22,7 @@ import type {
   LookupStatus,
   NormalizedBookMetadata,
   OcrExtractionResult,
+  OcrPageType,
   ProviderStatus,
   SecondarySearchCandidate,
 } from "@/types";
@@ -81,6 +82,7 @@ export function BookNotFoundPanel({
   providerStatuses = [],
   warnings = [],
   autoOpenPhotoFallback = false,
+  requestedPhotoSlot = null,
   onRetrySearch,
   onSelectResult,
   onApplyOcrExtraction,
@@ -96,6 +98,7 @@ export function BookNotFoundPanel({
   providerStatuses?: ProviderStatus[];
   warnings?: string[];
   autoOpenPhotoFallback?: boolean;
+  requestedPhotoSlot?: OcrPageType | null;
   onRetrySearch: () => void;
   onSelectResult: (metadata: NormalizedBookMetadata, linkMapping: boolean) => void;
   onApplyOcrExtraction: (extraction: OcrExtractionResult) => void;
@@ -124,10 +127,10 @@ export function BookNotFoundPanel({
   >(autoOpenPhotoFallback ? "upload" : "closed");
 
   React.useEffect(() => {
-    if (autoOpenPhotoFallback) {
+    if (autoOpenPhotoFallback || requestedPhotoSlot) {
       setPhotoScannerMode((curr) => (curr === "closed" ? "upload" : curr));
     }
-  }, [autoOpenPhotoFallback]);
+  }, [autoOpenPhotoFallback, requestedPhotoSlot]);
 
   const searchInputRef = React.useRef<HTMLInputElement | null>(null);
   const statusMeta = LOOKUP_STATUS_META[lookupStatus] ?? LOOKUP_STATUS_META.not_found;
@@ -284,6 +287,7 @@ export function BookNotFoundPanel({
         <BookPhotoScanner
           initialCaptureMode={photoScannerMode}
           showFallbackNotice={true}
+          requestedSlot={requestedPhotoSlot}
           onApplyExtraction={onApplyOcrExtraction}
           onSelectOnlineCandidate={onSelectOnlineCandidate}
           onSearchWithExtracted={(q, t) => {

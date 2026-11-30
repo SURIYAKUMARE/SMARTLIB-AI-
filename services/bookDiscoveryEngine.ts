@@ -26,6 +26,9 @@ import {
   lookupCrossrefByIsbn,
   lookupLibraryOfCongressByIsbn,
 } from "@/services/libraryCatalogService";
+import { lookupWorldCatByIsbn } from "@/services/worldCatService";
+import { lookupIsbndbByIsbn } from "@/services/isbndbService";
+import { researchMissingBookFields } from "@/services/fieldResearchService";
 import { searchBooksWithGoogleSearch } from "@/services/googleSearchService";
 import { researchBookWithGemini } from "@/services/geminiResearchService";
 import { researchBookWithOpenAI } from "@/services/openAIResearchService";
@@ -59,6 +62,12 @@ function defaultStages(): DiscoveryStageStatus[] {
     { key: "google_search", label: "Google Search", activeLabel: "Searching", state: "waiting" },
     { key: "gemini_research", label: "Gemini AI", activeLabel: "Researching", state: "waiting" },
     { key: "openai_research", label: "OpenAI", activeLabel: "Researching", state: "waiting" },
+    {
+      key: "field_research",
+      label: "Field-Level Research",
+      activeLabel: "Finding missing fields",
+      state: "waiting",
+    },
     {
       key: "book_photo_scanner",
       label: "Book Photo Scanner",
@@ -172,6 +181,7 @@ export async function discoverBookPipeline(options: {
   supabase?: SupabaseClient | null;
   actorId?: string | null;
   discoveryId?: string;
+  deepMode?: boolean;
   signal?: AbortSignal;
   onProgress?: DiscoveryProgressCallback;
 }): Promise<BookLookupResponse> {
@@ -239,13 +249,14 @@ export async function discoverBookPipeline(options: {
       isVerifiedLocal ? "Matched verified record in local database" : "Matched local ISBN cache"
     );
 
-    if (isVerifiedLocal || isComplete) {
+    if ((isVerifiedLocal || isComplete) && !options.deepMode) {
       for (const skipKey of [
         "google_books",
         "open_library",
         "google_search",
         "gemini_research",
         "openai_research",
+        "field_research",
         "book_photo_scanner",
         "ocr",
         "secondary_search",
@@ -328,12 +339,13 @@ export async function discoverBookPipeline(options: {
     emit("google_books", "searching", `Querying Google Books (${isbn13})...`);
     emit("open_library", "searching", `Querying Open Library (${isbn13})...`);
 
-    const [gbRes, olRes, iaRes, locRes, crRes] = await Promise.all([
+    const [gbRes, olRes, iaRes, locRes, crRes, wcRes] = await Promise.all([
       lookupGoogleBooksByIsbn(isbn13, isbn10),
       lookupOpenLibraryByIsbn(isbn13, isbn10),
       lookupInternetArchiveByIsbn(isbn13, isbn10),
       lookupLibraryOfCongressByIsbn(isbn13, isbn10),
       lookupCrossrefByIsbn(isbn13, isbn10),
+      lookupWorldCatByIsbn(isbn13, isbn10, sig),
     ]);
 
     void logProviderUsage({
@@ -444,6 +456,48 @@ export async function discoverBookPipeline(options: {
         metadata: iaRes.metadata,
         sourceUrl: `https://archive.org/search?query=isbn:${isbn13}`,
         evidence: "Internet Archive catalogue metadata",
+      });
+    }
+    if (
+      (wcRes.status === "found" || wcRes.status === "partial_match") &&
+      wcRes.metadata &&
+      verifyBarcodeCandidate(wcRes.metadata, isbn13, isbn10).accepted
+    ) {
+      candidates.push({
+        metadata: wcRes.metadata,
+        sourceUrl: wcRes.sourceReferences[0]?.url,
+        evidence: "OCLC WorldCat bibliographic record",
+        isVerifiedSource: true,
+      });
+    }
+    const isbndbBudget = await canUseProviderWithinBudget({
+      provider: "isbndb",
+      billable: true,
+      policy,
+      supabase: options.supabase,
+    });
+    if (isbndbBudget.allowed && cfg.enableIsbndb && cfg.isbndbApiKey && !sig.aborted) {
+      const dbRes = await lookupIsbndbByIsbn(isbn13, isbn10, sig);
+      if (
+        (dbRes.status === "found" || dbRes.status === "partial_match") &&
+        dbRes.metadata &&
+        verifyBarcodeCandidate(dbRes.metadata, isbn13, isbn10).accepted
+      ) {
+        candidates.push({
+          metadata: dbRes.metadata,
+          sourceUrl: dbRes.sourceReferences[0]?.url,
+          evidence: "ISBNdb bibliographic record",
+        });
+      }
+      void logProviderUsage({
+        provider: "isbndb",
+        mode: policy.mode,
+        operation: "isbn_lookup",
+        querySummary: isbn13,
+        status: dbRes.status,
+        billable: true,
+        actorId: options.actorId,
+        supabase: options.supabase,
       });
     }
   }
@@ -689,6 +743,57 @@ export async function discoverBookPipeline(options: {
     }
   } else if (level4Strong) {
     emit("openai_research", "skipped", "Complete metadata already retrieved");
+  }
+
+  // =========================================================================
+  // FIELD-LEVEL RESEARCH PASS (when Title exists but bibliographic fields are missing)
+  // =========================================================================
+  const preAgg = aggregateDiscoveryMetadata(candidates);
+  const preMissing = computeMissingFields(preAgg.metadata);
+  if (
+    !sig.aborted &&
+    preAgg.metadata?.title?.trim() &&
+    preMissing.length > 0 &&
+    (options.deepMode || cfg.geminiApiKey || (cfg.googleSearchApiKey && cfg.googleSearchEngineId))
+  ) {
+    emit(
+      "field_research",
+      "searching",
+      `Researching missing fields: ${preMissing.join(", ")}...`
+    );
+    const enriched = await researchMissingBookFields({
+      isbn13,
+      isbn10,
+      title: preAgg.metadata.title,
+      authors: preAgg.metadata.authors,
+      publisherName: preAgg.metadata.publisher_name,
+      publisherYear: preAgg.metadata.publisher_year,
+      edition: preAgg.metadata.edition,
+      missingFields: preMissing,
+      deepMode: Boolean(options.deepMode),
+      existingMetadata: preAgg.metadata,
+      supabase: options.supabase,
+      actorId: options.actorId,
+      signal: sig,
+    });
+    if (enriched.mergedMetadata) {
+      candidates.push({
+        metadata: enriched.mergedMetadata,
+        sourceUrl: enriched.sourceReferences[0]?.url,
+        evidence: `Field-level enrichment (${preMissing.join(", ")})`,
+      });
+      emit("field_research", enriched.foundNewFields ? "found" : "not_found");
+    } else {
+      emit("field_research", "not_found");
+    }
+  } else {
+    emit(
+      "field_research",
+      "skipped",
+      preMissing.length === 0
+        ? "All core bibliographic fields populated"
+        : "Available for manual Find Missing Details trigger"
+    );
   }
 
   // =========================================================================

@@ -42,6 +42,7 @@ vi.mock("@/lib/auth/session", async () => {
           eq: () => chain,
           in: () => chain,
           gt: () => chain,
+          gte: () => chain,
           or: () => chain,
           limit: () => chain,
           order: () => chain,
@@ -85,6 +86,7 @@ import { POST as analyzeImagesPost } from "@/app/api/books/analyze-images/route"
 import { POST as verifyPost } from "@/app/api/books/verify/route";
 import { GET as discoveryStatusGet } from "@/app/api/books/discovery-status/route";
 import { GET as providersStatusGet } from "@/app/api/providers/status/route";
+import { POST as researchFieldsPost } from "@/app/api/books/research-fields/route";
 
 describe("API route integration & authorization", () => {
   beforeEach(() => {
@@ -422,5 +424,99 @@ describe("API route integration & authorization", () => {
     else delete process.env.GEMINI_API_KEY;
     if (prevOpenAI !== undefined) process.env.OPENAI_API_KEY = prevOpenAI;
     else delete process.env.OPENAI_API_KEY;
+  });
+
+  it("supports POST /api/books/research-fields and saves notApplicableFields in POST /api/books", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("googleapis.com/books/v1/volumes")) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                volumeInfo: {
+                  title: "Effective Java",
+                  authors: ["Joshua Bloch"],
+                  publisher: "Addison-Wesley",
+                  publishedDate: "2018",
+                  pageCount: 416,
+                  industryIdentifiers: [{ type: "ISBN_13", identifier: "9780134685991" }],
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    const researchRes = await researchFieldsPost(
+      new Request("http://localhost/api/books/research-fields", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          isbn13: "9780134685991",
+          title: "Effective Java",
+          authors: ["Joshua Bloch"],
+          missingFields: ["page_count", "publisher_year"],
+        }),
+      })
+    );
+    expect(researchRes.status).toBe(200);
+    const researchJson = await researchRes.json();
+    expect(researchJson.foundNewFields).toBe(true);
+    expect(researchJson.mergedMetadata?.page_count).toBe(416);
+
+    mockAuthState.rpcMock.mockResolvedValueOnce({ data: { copy_id: "c-na-1" }, error: null });
+    const saveRes = await saveBookPost(
+      new Request("http://localhost/api/books", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          entry: {
+            accessionNumber: "000321",
+            title: "Effective Java",
+            subTitle: "",
+            author1: "Joshua Bloch",
+            auth2: "",
+            auth3: "",
+            callNumber: "005.133 BLO",
+            page: "416",
+            price: "650.00",
+            edition: "3rd",
+            volume: "",
+            dateOfEntry: "2026-12-01",
+            isbn13: "9780134685991",
+            publisherName: "Addison-Wesley",
+            publisherYear: "2018",
+            publisherPlace: "Boston",
+            subjectName: "Computer Science",
+            keyword: "Java",
+            department: "CSE",
+            location: "Main Stack",
+            bookType: "Book",
+            billNumber: "",
+            billDate: "",
+            state: "Available",
+          },
+          notApplicableFields: ["subTitle", "auth2", "auth3", "volume"],
+          verificationStatus: "verified",
+        }),
+      })
+    );
+    expect(saveRes.status).toBe(201);
+    expect(mockAuthState.rpcMock).toHaveBeenCalledTimes(1);
+    const rpcArgs = mockAuthState.rpcMock.mock.calls[0]?.[1] as {
+      p_copy_overrides?: Record<string, unknown>;
+    };
+    expect(rpcArgs.p_copy_overrides?.not_applicable_fields).toEqual([
+      "subTitle",
+      "auth2",
+      "auth3",
+      "volume",
+    ]);
+
+    fetchSpy.mockRestore();
   });
 });
