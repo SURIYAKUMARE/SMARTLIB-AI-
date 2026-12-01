@@ -99,7 +99,9 @@ export async function researchBookWithGemini(options: {
     options.queries?.length ? `Suggested search queries: ${options.queries.join(" | ")}` : "",
     "STRICT VERIFICATION RULES:",
     "1. Search the web via Google Search grounding before answering. NEVER rely on model memory alone.",
-    "2. If no authoritative web evidence confirms this exact ISBN/edition, set identified=false and return null fields.",
+    options.isbn13 || options.isbn10 || options.rawBarcode
+      ? "2. If no authoritative web evidence confirms this exact ISBN/edition, set identified=false and return null fields."
+      : "2. Find the matching authoritative edition for the given Title and/or Author (matching Edition/Publisher if provided) and retrieve all verifiable bibliographic fields (including ISBN-13, ISBN-10, subtitle, all authors, publisher name, year, place, edition, volume, page count, subjects, keywords). If no authoritative web evidence confirms the book, set identified=false.",
     "3. NEVER invent missing fields (set missing fields to null or []).",
     "4. Return ONLY valid JSON inside a ```json block matching:",
     '{ "identified": boolean, "title": string|null, "subtitle": string|null, "authors": string[], "isbn13": string|null, "isbn10": string|null, "publisherName": string|null, "publisherYear": string|null, "publisherPlace": string|null, "edition": string|null, "volume": string|null, "pageCount": number|null, "subjects": string[], "keywords": string[], "evidenceSummary": string|null, "sourceUrls": string[] }',

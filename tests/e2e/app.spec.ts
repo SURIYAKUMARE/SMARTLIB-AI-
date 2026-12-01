@@ -294,4 +294,119 @@ test.describe("SmartLib AI UI & Responsive Verification", () => {
     );
     expect(overflow).toBe(false);
   });
+
+  test("searches by Title & Author under Manual Entry and auto-fills all 24 Excel fields using AI", async ({
+    page,
+  }) => {
+    await page.route("**/api/accession/check*", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          valid: true,
+          available: true,
+          accessionNumber: "000777",
+          existingCopy: null,
+        }),
+      });
+    });
+
+    let capturedSearchBody: Record<string, unknown> | null = null;
+    await page.route("**/api/books/search*", async (route) => {
+      capturedSearchBody = route.request().postDataJSON() as Record<string, unknown>;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          queriesExecuted: ['"Effective Java" "Joshua Bloch"'],
+          providerStatuses: [
+            { provider: "google_books", label: "Google Books", status: "found" },
+            { provider: "open_library", label: "Open Library", status: "found" },
+            { provider: "gemini_research", label: "Gemini AI Research", status: "found" },
+          ],
+          candidates: [
+            {
+              verdict: "exact_edition_match",
+              matchReasons: ["Strong title match", "Author name aligns"],
+              mismatchReasons: [],
+              metadata: {
+                isbn_13: "9780134685991",
+                isbn_10: "0134685997",
+                title: "Effective Java",
+                subtitle: "Third Edition",
+                authors: ["Joshua Bloch"],
+                page_count: 416,
+                edition: "3rd Edition",
+                volume: null,
+                publisher_name: "Addison-Wesley",
+                publisher_year: "2018",
+                publisher_place: "Boston",
+                subjects: ["Programming Languages"],
+                keywords: ["Java", "Software Engineering"],
+                description: null,
+                language: "en",
+                cover_url: null,
+                metadata_source: "gemini_research",
+                field_sources: { title: "gemini_research", page_count: "open_library" },
+                conflicts: [],
+              },
+            },
+          ],
+          mergedMetadata: {
+            isbn_13: "9780134685991",
+            isbn_10: "0134685997",
+            title: "Effective Java",
+            subtitle: "Third Edition",
+            authors: ["Joshua Bloch"],
+            page_count: 416,
+            edition: "3rd Edition",
+            volume: null,
+            publisher_name: "Addison-Wesley",
+            publisher_year: "2018",
+            publisher_place: "Boston",
+            subjects: ["Programming Languages"],
+            keywords: ["Java", "Software Engineering"],
+            description: null,
+            language: "en",
+            cover_url: null,
+            metadata_source: "gemini_research",
+            field_sources: {
+              title: "gemini_research",
+              authors: "google_books",
+              page_count: "open_library",
+            },
+            conflicts: [],
+          },
+          fieldProvenance: {},
+          sourceReferences: [],
+          warnings: [],
+        }),
+      });
+    });
+
+    await page.goto("/scan");
+    await page.getByLabel("Accession Number").fill("000777");
+    await page.getByRole("button", { name: /Manual Entry/i }).click();
+
+    await expect(page.getByLabel("Book Title")).toBeEnabled({ timeout: 5000 });
+    await page.getByLabel("Book Title").fill("Effective Java");
+    await page.getByLabel("Author Name").fill("Joshua Bloch");
+    await page.getByRole("button", { name: /Search & AI Fill Details/i }).click();
+
+    await expect.poll(() => capturedSearchBody?.mode).toBe("title_author_ai");
+    expect(capturedSearchBody?.title).toBe("Effective Java");
+    expect(capturedSearchBody?.author).toBe("Joshua Bloch");
+
+    await expect(page.getByLabel(/#1\s*Accession Number/i)).toHaveValue("000777");
+    await expect(page.getByLabel(/#2\s*Title/i)).toHaveValue("Effective Java");
+    await expect(page.getByLabel(/#3\s*Sub-Title/i)).toHaveValue("Third Edition");
+    await expect(page.getByLabel(/#4\s*Author 1/i)).toHaveValue("Joshua Bloch");
+    await expect(page.getByLabel(/#8\s*Page/i)).toHaveValue("416");
+    await expect(page.getByLabel(/#10\s*Edition/i)).toHaveValue("3rd Edition");
+    await expect(page.getByLabel(/#13\s*ISBN 13/i)).toHaveValue("9780134685991");
+    await expect(page.getByLabel(/#14\s*Publisher Name/i)).toHaveValue("Addison-Wesley");
+    await expect(page.getByLabel(/#15\s*Publisher Year/i)).toHaveValue("2018");
+    await expect(page.getByLabel(/#16\s*Publisher Place/i)).toHaveValue("Boston");
+    await expect(page.getByLabel(/#17\s*Subject Name/i)).toHaveValue("Programming Languages");
+  });
 });

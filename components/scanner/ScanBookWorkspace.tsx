@@ -1,7 +1,9 @@
 "use client";
 
 import * as React from "react";
-import { Loader2, WifiOff } from "lucide-react";
+import { Loader2, WifiOff, Sparkles } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
 import {
   AccessionNumberInput,
   type AccessionStatus,
@@ -180,6 +182,11 @@ export function ScanBookWorkspace({
   const [notApplicableFields, setNotApplicableFields] = React.useState<string[]>([]);
   const [researchingMissing, setResearchingMissing] = React.useState(false);
   const [deepResearching, setDeepResearching] = React.useState(false);
+  const [titleAuthorFocusPulse, setTitleAuthorFocusPulse] = React.useState(0);
+  const [titleAuthorSearching, setTitleAuthorSearching] = React.useState(false);
+  const [titleAuthorCandidates, setTitleAuthorCandidates] = React.useState<
+    SecondarySearchCandidate[]
+  >([]);
   const [requestedPhotoSlot, setRequestedPhotoSlot] = React.useState<OcrPageType | null>(null);
   const [lastMetadata, setLastMetadata] = React.useState<NormalizedBookMetadata | null>(null);
   const [existingCopiesCount, setExistingCopiesCount] = React.useState(0);
@@ -997,10 +1004,11 @@ export function ScanBookWorkspace({
         return;
       }
 
-      if (!entry.title.trim() && !entry.isbn13.trim()) {
+      if (!entry.title.trim() && !entry.author1.trim() && !entry.isbn13.trim()) {
         toast({
-          title: "Title or ISBN Needed",
-          description: "Enter Title/ISBN or scan cover photos first so targeted research knows what book to verify.",
+          title: "Title, Author, or ISBN Needed",
+          description:
+            "Enter Title, Author, or ISBN (or scan cover photos) first so AI research knows what book to verify.",
           variant: "warning",
         });
         return;
@@ -1054,6 +1062,9 @@ export function ScanBookWorkspace({
 
         const m = data.mergedMetadata;
         if (m) {
+          if (m.isbn_10) {
+            setIsbn10((prev) => prev || m.isbn_10 || null);
+          }
           setEntry((prev) => ({
             ...prev,
             title: prev.title.trim() || m.title || prev.title,
@@ -1061,6 +1072,7 @@ export function ScanBookWorkspace({
             author1: prev.author1.trim() || m.authors?.[0] || prev.author1,
             auth2: prev.auth2.trim() || m.authors?.[1] || prev.auth2,
             auth3: prev.auth3.trim() || m.authors?.[2] || prev.auth3,
+            isbn13: prev.isbn13.trim() || m.isbn_13 || prev.isbn13,
             page: prev.page.trim() || (m.page_count ? String(m.page_count) : prev.page),
             edition: prev.edition.trim() || m.edition || prev.edition,
             volume: prev.volume.trim() || m.volume || prev.volume,
@@ -1110,13 +1122,277 @@ export function ScanBookWorkspace({
     [entry, extraAuthors, isOnline, isbn10, lastMetadata, toast]
   );
 
+  const handleTitleAuthorAiSearch = React.useCallback(
+    async (input?: {
+      title?: string;
+      author?: string;
+      editionOrPublisher?: string;
+      edition?: string;
+      publisher?: string;
+    }) => {
+      const cleanTitle = (input?.title ?? entry.title).trim();
+      const cleanAuthor = (input?.author ?? entry.author1).trim();
+      const extraHint = input?.editionOrPublisher?.trim() ?? "";
+      const looksLikeEdition = /\d+(?:st|nd|rd|th)|\bed\b|edition|rev|reprint/i.test(extraHint);
+      const cleanEdition =
+        (input?.edition ?? entry.edition).trim() || (looksLikeEdition ? extraHint : "");
+      const cleanPublisher =
+        (input?.publisher ?? entry.publisherName).trim() || (!looksLikeEdition ? extraHint : "");
+      const currentIsbn = entry.isbn13.trim();
+
+      if (!cleanTitle && !cleanAuthor && !currentIsbn) {
+        toast({
+          title: "Title or Author Required",
+          description: "Enter the book Title and/or Author first to research and auto-fill details.",
+          variant: "warning",
+        });
+        return;
+      }
+
+      if (!isOnline) {
+        toast({
+          title: "Offline Mode",
+          description: "Online & AI research requires an active internet connection.",
+          variant: "warning",
+        });
+        return;
+      }
+
+      discoverAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      discoverAbortRef.current = ctrl;
+      setTitleAuthorSearching(true);
+      setDeepResearching(true);
+      setTitleAuthorCandidates([]);
+
+      try {
+        const res = await fetch("/api/books/search", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: ctrl.signal,
+          body: JSON.stringify({
+            mode: "title_author_ai",
+            deepEnrich: true,
+            title: cleanTitle || null,
+            author: cleanAuthor || null,
+            publisher: cleanPublisher || null,
+            edition: cleanEdition || null,
+            isbn13: currentIsbn || null,
+          }),
+        });
+
+        const data = (await res.json().catch(() => ({}))) as {
+          candidates?: SecondarySearchCandidate[];
+          mergedMetadata?: NormalizedBookMetadata | null;
+          fieldProvenance?: Record<string, FieldProvenance>;
+          sourceReferences?: SourceReference[];
+          providerStatuses?: ProviderStatus[];
+          warnings?: string[];
+          error?: string;
+        };
+
+        if (!res.ok) {
+          toast({
+            title: "Title & Author Search Failed",
+            description: data.error ?? `HTTP ${res.status}`,
+            variant: "error",
+          });
+          return;
+        }
+
+        const usableCandidates = (data.candidates ?? []).filter(
+          (c) => c.verdict !== "edition_mismatch"
+        );
+        setTitleAuthorCandidates(usableCandidates.slice(0, 6));
+
+        const topCandidate = usableCandidates[0] ?? data.candidates?.[0] ?? null;
+        let finalMeta = data.mergedMetadata ?? topCandidate?.metadata ?? null;
+
+        if (!finalMeta) {
+          setEntry((prev) => ({
+            ...applySessionDefaults(prev, settings, sessionDefaults),
+            accessionNumber: prev.accessionNumber || accessionNumber.trim(),
+            title: prev.title || cleanTitle,
+            author1: prev.author1 || cleanAuthor,
+            edition: prev.edition || cleanEdition,
+            publisherName: prev.publisherName || cleanPublisher,
+          }));
+          setMetadataSource("manual");
+          setShowForm(true);
+          toast({
+            title: "No Exact Match Found Online",
+            description:
+              data.warnings?.[0] ??
+              "Seeded your entered Title & Author into the form. Adjust spelling or try Scan Book Photos.",
+            variant: "warning",
+          });
+          return;
+        }
+
+        // Preserve user-typed values if provider omitted them
+        finalMeta = {
+          ...finalMeta,
+          title: finalMeta.title || cleanTitle,
+          authors:
+            finalMeta.authors?.length > 0
+              ? finalMeta.authors
+              : cleanAuthor
+                ? [cleanAuthor]
+                : [],
+          edition: finalMeta.edition || cleanEdition || null,
+          publisher_name: finalMeta.publisher_name || cleanPublisher || null,
+          isbn_13: finalMeta.isbn_13 || currentIsbn || null,
+          fieldProvenance: data.fieldProvenance ?? finalMeta.fieldProvenance,
+          sourceUrls: data.sourceReferences?.length
+            ? data.sourceReferences
+            : finalMeta.sourceUrls,
+        };
+
+        setDiscoveryMethod("title_author_ai_research");
+        populateFromMetadata(finalMeta, {
+          scannedBarcode: finalMeta.isbn_13 ?? rawScannedBarcode ?? "",
+          format: finalMeta.isbn_13 ? "ISBN-13" : detectedFormat ?? "UNKNOWN",
+          linkMapping: false,
+        });
+
+        // If core Excel bibliographic fields are still blank, automatically run targeted field research
+        const missingLabels: string[] = [];
+        if (!finalMeta.page_count) missingLabels.push("Page");
+        if (!finalMeta.publisher_year) missingLabels.push("Publisher Year");
+        if (!finalMeta.publisher_place) missingLabels.push("Publisher Place");
+        if (!finalMeta.edition) missingLabels.push("Edition");
+        if (!finalMeta.subjects?.length) missingLabels.push("Subject Name");
+
+        if (missingLabels.length > 0 && !ctrl.signal.aborted) {
+          const enrichRes = await fetch("/api/books/research-fields", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            signal: ctrl.signal,
+            body: JSON.stringify({
+              isbn13: finalMeta.isbn_13,
+              isbn10: finalMeta.isbn_10,
+              title: finalMeta.title,
+              subtitle: finalMeta.subtitle,
+              authors: finalMeta.authors,
+              publisherName: finalMeta.publisher_name,
+              publisherYear: finalMeta.publisher_year,
+              publisherPlace: finalMeta.publisher_place,
+              edition: finalMeta.edition,
+              volume: finalMeta.volume,
+              pageCount: finalMeta.page_count,
+              subjectName: finalMeta.subjects?.[0] ?? null,
+              missingFields: missingLabels,
+              deepMode: true,
+              existingMetadata: finalMeta,
+            }),
+          }).catch(() => null);
+
+          if (enrichRes?.ok) {
+            const enrichData = (await enrichRes.json().catch(() => ({}))) as {
+              mergedMetadata?: NormalizedBookMetadata | null;
+              fieldProvenance?: Record<string, FieldProvenance>;
+              sourceReferences?: SourceReference[];
+            };
+            const m = enrichData.mergedMetadata;
+            if (m) {
+              if (m.isbn_10) setIsbn10((prev) => prev || m.isbn_10 || null);
+              setEntry((prev) => ({
+                ...prev,
+                subTitle: prev.subTitle.trim() || m.subtitle || prev.subTitle,
+                author1: prev.author1.trim() || m.authors?.[0] || prev.author1,
+                auth2: prev.auth2.trim() || m.authors?.[1] || prev.auth2,
+                auth3: prev.auth3.trim() || m.authors?.[2] || prev.auth3,
+                isbn13: prev.isbn13.trim() || m.isbn_13 || prev.isbn13,
+                page: prev.page.trim() || (m.page_count ? String(m.page_count) : prev.page),
+                edition: prev.edition.trim() || m.edition || prev.edition,
+                volume: prev.volume.trim() || m.volume || prev.volume,
+                publisherName:
+                  prev.publisherName.trim() || m.publisher_name || prev.publisherName,
+                publisherYear:
+                  prev.publisherYear.trim() || m.publisher_year || prev.publisherYear,
+                publisherPlace:
+                  prev.publisherPlace.trim() || m.publisher_place || prev.publisherPlace,
+                subjectName: prev.subjectName.trim() || m.subjects?.[0] || prev.subjectName,
+                keyword:
+                  prev.keyword.trim() ||
+                  (m.keywords?.length ? m.keywords.join(", ") : prev.keyword),
+              }));
+              setFieldSources((prev) => ({ ...m.field_sources, ...prev }));
+              if (enrichData.fieldProvenance) {
+                setFieldProvenance((prev) => ({ ...enrichData.fieldProvenance, ...prev }));
+              }
+              if (enrichData.sourceReferences?.length) {
+                setSourceReferences((prev) => [...prev, ...enrichData.sourceReferences!]);
+              }
+              setLastMetadata(m);
+              finalMeta = m;
+            }
+          }
+        }
+
+        const activeHits = (data.providerStatuses ?? [])
+          .filter((p) => p.status === "found")
+          .map((p) => p.label)
+          .join(", ");
+
+        toast({
+          title: "Book Details Filled Using AI",
+          description: `Populated "${finalMeta.title}"${finalMeta.isbn_13 ? ` (ISBN ${finalMeta.isbn_13})` : ""}${activeHits ? ` from ${activeHits}` : ""}.`,
+          variant: "success",
+        });
+      } catch (err) {
+        if ((err as Error)?.name === "AbortError") return;
+        toast({
+          title: "Network Error",
+          description: "Unable to reach AI & book search services.",
+          variant: "error",
+        });
+      } finally {
+        setTitleAuthorSearching(false);
+        setDeepResearching(false);
+      }
+    },
+    [
+      accessionNumber,
+      detectedFormat,
+      entry.author1,
+      entry.edition,
+      entry.isbn13,
+      entry.publisherName,
+      entry.title,
+      isOnline,
+      populateFromMetadata,
+      rawScannedBarcode,
+      sessionDefaults,
+      settings,
+      toast,
+    ]
+  );
+
   const handleDeepResearch = React.useCallback(() => {
     if (rawScannedBarcode?.trim()) {
       void handleBarcodeCaptured(rawScannedBarcode, detectedFormat ?? undefined, true);
+    } else if (entry.title.trim() || entry.author1.trim()) {
+      void handleTitleAuthorAiSearch({
+        title: entry.title,
+        author: entry.author1,
+        publisher: entry.publisherName,
+        edition: entry.edition,
+      });
     } else {
       void handleFindMissingDetails([], true);
     }
-  }, [detectedFormat, handleBarcodeCaptured, handleFindMissingDetails, rawScannedBarcode]);
+  }, [
+    detectedFormat,
+    entry.author1,
+    entry.edition,
+    entry.publisherName,
+    entry.title,
+    handleBarcodeCaptured,
+    handleFindMissingDetails,
+    handleTitleAuthorAiSearch,
+    rawScannedBarcode,
+  ]);
 
   const resetForNextBook = React.useCallback(
     (advanceAccession: boolean) => {
@@ -1130,6 +1406,7 @@ export function ScanBookWorkspace({
       setNotFoundState(null);
       setRequestedPhotoSlot(null);
       setCapturedPhotos([]);
+      setTitleAuthorCandidates([]);
       setCameraScanMode("barcode");
       setDiscoveryStages([]);
       setActiveDiscoveryId(null);
@@ -1427,6 +1704,18 @@ export function ScanBookWorkspace({
               type="button"
               disabled={!isScannerUnlocked}
               onClick={() => {
+                setNotFoundState(null);
+                setScannerMode("manual");
+                setTitleAuthorFocusPulse((p) => p + 1);
+              }}
+              className="text-xs font-semibold text-[#065F46] hover:underline disabled:opacity-40 cursor-pointer"
+            >
+              Title &amp; Author AI Search →
+            </button>
+            <button
+              type="button"
+              disabled={!isScannerUnlocked}
+              onClick={() => {
                 setMetadataSource("none");
                 setVerificationStatus("pending_verification");
                 setScannerMode("camera");
@@ -1537,16 +1826,20 @@ export function ScanBookWorkspace({
           <ManualScanner
             disabled={!isScannerUnlocked}
             loading={lookupLoading}
+            searchingTitleAuthor={titleAuthorSearching}
+            titleAuthorFocusPulse={titleAuthorFocusPulse}
             onSubmitBarcode={(code) => void handleBarcodeCaptured(code)}
+            onSearchByTitleAuthor={(input) => void handleTitleAuthorAiSearch(input)}
           />
         )}
 
-        {lookupLoading && (
+        {(lookupLoading || titleAuthorSearching) && (
           <div className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-[#065F46]">
             <Loader2 className="h-4 w-4 animate-spin" />
             <span>
-              Running Multi-Source Discovery Engine (Local DB, Google Books, Open Library, Google
-              Search &amp; AI Research)...
+              {titleAuthorSearching
+                ? "Searching by Title & Author across Local DB, Google Books, Open Library, LoC & AI Web Research..."
+                : "Running Multi-Source Discovery Engine (Local DB, Google Books, Open Library, Google Search & AI Research)..."}
             </span>
           </div>
         )}
@@ -1606,6 +1899,8 @@ export function ScanBookWorkspace({
           }
           onApplyOcrExtraction={handleApplyOcrExtraction}
           onSelectOnlineCandidate={handleSelectOnlineCandidate}
+          onAiTitleAuthorSearch={(input) => void handleTitleAuthorAiSearch(input)}
+          aiSearching={titleAuthorSearching}
           onSelectResult={(meta, shouldLink) =>
             populateFromMetadata(meta, {
               scannedBarcode: notFoundState.rawBarcode,
@@ -1633,6 +1928,62 @@ export function ScanBookWorkspace({
       {/* Step 4: Book Preview + Data Completion Dashboard + 24-Field Editable Form */}
       {showForm && (
         <div className="space-y-4">
+          {titleAuthorCandidates.length > 1 && (
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50/40 p-4 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs font-semibold text-[#065F46] flex items-center gap-1.5">
+                  <Sparkles className="h-3.5 w-3.5" />
+                  <span>
+                    Other Matching Editions Found via Title &amp; Author Search (
+                    {titleAuthorCandidates.length})
+                  </span>
+                </p>
+                <span className="text-[11px] text-[#64748B]">
+                  Top verified match auto-filled below — switch if needed
+                </span>
+              </div>
+              <div className="grid gap-2 md:grid-cols-2 lg:grid-cols-3">
+                {titleAuthorCandidates.slice(0, 6).map((cand, idx) => (
+                  <div
+                    key={`${cand.metadata.isbn_13 ?? cand.metadata.title}-${idx}`}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-white p-2.5"
+                  >
+                    <div className="min-w-0">
+                      <p className="truncate text-xs font-semibold text-[#0F172A]">
+                        {cand.metadata.title}
+                      </p>
+                      <p className="truncate text-[11px] text-[#64748B]">
+                        {cand.metadata.authors.slice(0, 2).join(", ") || "Unknown Author"} ·{" "}
+                        {cand.metadata.publisher_year || "Year?"} ·{" "}
+                        {cand.metadata.isbn_13 || "No ISBN"}
+                      </p>
+                      <div className="mt-1 flex items-center gap-1">
+                        <Badge variant="secondary" className="text-[10px]">
+                          {cand.metadata.metadata_source.replace(/_/g, " ")}
+                        </Badge>
+                      </div>
+                    </div>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() =>
+                        populateFromMetadata(cand.metadata, {
+                          scannedBarcode: cand.metadata.isbn_13 ?? rawScannedBarcode ?? "",
+                          format: cand.metadata.isbn_13 ? "ISBN-13" : detectedFormat ?? "UNKNOWN",
+                          linkMapping: false,
+                        })
+                      }
+                      className="shrink-0 text-xs"
+                    >
+                      Use Edition
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           <BookPreviewCard
             entry={entry}
             coverUrl={coverUrl}
@@ -1687,6 +2038,15 @@ export function ScanBookWorkspace({
             onVerificationStatusChange={setVerificationStatus}
             saving={saving}
             showScanNext={true}
+            onAiAutoFillFromForm={() =>
+              void handleTitleAuthorAiSearch({
+                title: entry.title,
+                author: entry.author1,
+                publisher: entry.publisherName,
+                edition: entry.edition,
+              })
+            }
+            aiFillingFromForm={titleAuthorSearching || deepResearching}
             onSave={() => void submitSave(false)}
             onSaveAndNext={() => void submitSave(true)}
             onRescan={() => {

@@ -26,7 +26,7 @@ const MODES: Array<{
   {
     id: "manual",
     label: "Manual Entry",
-    description: "Type or paste ISBN-10 / ISBN-13",
+    description: "Type ISBN/Barcode or Title & Author AI Search",
     icon: Keyboard,
   },
 ];

@@ -70,6 +70,12 @@ export function generateSecondaryBookQueries(input: SecondaryBookQueryInput): st
   if (title && queries.length === 0) {
     queries.push(`"${title}" book`);
   }
+  if (!title && author) {
+    queries.push(`"${author}" book author publisher ISBN`);
+  }
+  if (title && author && !isbn) {
+    queries.push(`${title} ${author} publisher year pages ISBN`);
+  }
 
   return Array.from(new Set(queries)).slice(0, 6);
 }

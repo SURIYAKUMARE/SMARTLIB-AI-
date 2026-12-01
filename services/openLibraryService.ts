@@ -293,13 +293,19 @@ export async function lookupOpenLibraryByIsbn(
  */
 export async function searchOpenLibrary(
   query: string,
-  searchType: "title" | "author" | "publisher" | "isbn" | "edition" | "general" = "general"
+  searchType: "title" | "author" | "publisher" | "isbn" | "edition" | "general" = "general",
+  filters?: { title?: string; author?: string; publisher?: string; edition?: string }
 ): Promise<{ results: NormalizedBookMetadata[]; error?: string }> {
   const trimmed = query.trim();
-  if (!trimmed) return { results: [] };
+  const hasStructured = Boolean(filters?.title?.trim() || filters?.author?.trim());
+  if (!trimmed && !hasStructured) return { results: [] };
 
   const url = new URL("https://openlibrary.org/search.json");
-  if (searchType === "title") {
+  if (hasStructured) {
+    if (filters?.title?.trim()) url.searchParams.set("title", filters.title.trim());
+    if (filters?.author?.trim()) url.searchParams.set("author", filters.author.trim());
+    if (filters?.publisher?.trim()) url.searchParams.set("publisher", filters.publisher.trim());
+  } else if (searchType === "title") {
     url.searchParams.set("title", trimmed);
   } else if (searchType === "author") {
     url.searchParams.set("author", trimmed);

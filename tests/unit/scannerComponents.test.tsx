@@ -327,4 +327,67 @@ describe("Scanner & BookDetailsForm Components", () => {
 
     mockFetch.mockRestore();
   });
+
+  it("ManualScanner submits Title & Author AI search cleanly and enforces Accession lock", () => {
+    const onTitleAuthor = vi.fn();
+    const { rerender } = render(
+      <ManualScanner
+        disabled={true}
+        onSubmitBarcode={vi.fn()}
+        onSearchByTitleAuthor={onTitleAuthor}
+      />
+    );
+
+    expect(screen.getByLabelText("Book Title")).toBeDisabled();
+    expect(screen.getByLabelText("Author Name")).toBeDisabled();
+
+    rerender(
+      <ManualScanner
+        disabled={false}
+        onSubmitBarcode={vi.fn()}
+        onSearchByTitleAuthor={onTitleAuthor}
+      />
+    );
+
+    fireEvent.change(screen.getByLabelText("Book Title"), {
+      target: { value: "Effective Java" },
+    });
+    fireEvent.change(screen.getByLabelText("Author Name"), {
+      target: { value: "Joshua Bloch" },
+    });
+    fireEvent.change(screen.getByLabelText("Publisher or Edition (Optional)"), {
+      target: { value: "3rd Edition" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Search & AI Fill Details/i }));
+
+    expect(onTitleAuthor).toHaveBeenCalledTimes(1);
+    expect(onTitleAuthor).toHaveBeenCalledWith({
+      title: "Effective Java",
+      author: "Joshua Bloch",
+      editionOrPublisher: "3rd Edition",
+    });
+  });
+
+  it("BookDetailsForm triggers AI auto-fill from Title & Author button", () => {
+    const entry = createEmptyExcelBookEntry("000888");
+    entry.title = "Clean Code";
+    entry.author1 = "Robert C. Martin";
+    const onAiFill = vi.fn();
+
+    render(
+      <BookDetailsForm
+        entry={entry}
+        onChange={vi.fn()}
+        fieldSources={{}}
+        settings={DEFAULT_LIBRARY_SETTINGS}
+        verificationStatus="pending_verification"
+        onVerificationStatusChange={vi.fn()}
+        onSave={vi.fn()}
+        onAiAutoFillFromForm={onAiFill}
+      />
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /AI Fill Details from Title & Author/i }));
+    expect(onAiFill).toHaveBeenCalledTimes(1);
+  });
 });

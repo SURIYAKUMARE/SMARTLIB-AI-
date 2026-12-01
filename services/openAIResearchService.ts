@@ -163,7 +163,9 @@ export async function researchBookWithOpenAI(options: {
     options.missingFields?.length ? `Missing Fields: ${options.missingFields.join(", ")}` : "",
     options.queries?.length ? `Search queries: ${options.queries.join(" | ")}` : "",
     "Include supporting publisher, library catalogue, or bookseller URLs in sourceUrls.",
-    "Set identified=false if web evidence does not confirm the exact edition/ISBN.",
+    options.isbn13 || options.isbn10 || options.rawBarcode
+      ? "Set identified=false if web evidence does not confirm the exact edition/ISBN."
+      : "Find the authoritative edition matching this Title and/or Author and fill all verifiable bibliographic fields (including ISBN-13, ISBN-10, subtitle, authors, publisher, year, place, edition, volume, pageCount, subjects, keywords). Set identified=false if no reliable web source confirms it.",
   ]
     .filter(Boolean)
     .join("\n");

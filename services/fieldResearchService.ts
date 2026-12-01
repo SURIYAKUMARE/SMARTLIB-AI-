@@ -224,10 +224,18 @@ export async function researchMissingBookFields(
           supabase: req.supabase,
         });
       }
-    } else if (queries[0] && !deadlineController.signal.aborted) {
+    } else if ((req.title || req.authors?.length || queries[0]) && !deadlineController.signal.aborted) {
+      const textQuery =
+        [req.title, req.authors?.[0]].filter(Boolean).join(" ").trim() || queries[0] || "";
+      const filters = {
+        title: req.title ?? undefined,
+        author: req.authors?.[0] ?? undefined,
+        publisher: req.publisherName ?? undefined,
+        edition: req.edition ?? undefined,
+      };
       const [gbTxt, olTxt] = await Promise.all([
-        searchGoogleBooks(queries[0], "general"),
-        searchOpenLibrary(queries[0], "general"),
+        searchGoogleBooks(textQuery, "general", filters),
+        searchOpenLibrary(textQuery, "general", filters),
       ]);
       for (const item of [...gbTxt.results, ...olTxt.results]) {
         acceptSameEdition(item);

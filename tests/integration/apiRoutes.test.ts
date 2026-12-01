@@ -43,6 +43,8 @@ vi.mock("@/lib/auth/session", async () => {
           in: () => chain,
           gt: () => chain,
           gte: () => chain,
+          ilike: () => chain,
+          contains: () => chain,
           or: () => chain,
           limit: () => chain,
           order: () => chain,
@@ -87,6 +89,7 @@ import { POST as verifyPost } from "@/app/api/books/verify/route";
 import { GET as discoveryStatusGet } from "@/app/api/books/discovery-status/route";
 import { GET as providersStatusGet } from "@/app/api/providers/status/route";
 import { POST as researchFieldsPost } from "@/app/api/books/research-fields/route";
+import { POST as searchBooksPost } from "@/app/api/books/search/route";
 
 describe("API route integration & authorization", () => {
   beforeEach(() => {
@@ -566,5 +569,118 @@ describe("API route integration & authorization", () => {
     const sheet1 = wb.getWorksheet("Sheet1");
     expect(sheet1?.getRow(3).getCell(1).value).toBe("16543");
     expect(sheet1?.getRow(3).getCell(13).value).toBe("9788196187279");
+  });
+
+  it("supports POST /api/books/search in title_author_ai mode with structured Google Books intitle/inauthor + Open Library params and synthesized mergedMetadata", async () => {
+    const calledUrls: string[] = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      calledUrls.push(url);
+      if (url.includes("googleapis.com/books/v1/volumes")) {
+        return new Response(
+          JSON.stringify({
+            totalItems: 1,
+            items: [
+              {
+                volumeInfo: {
+                  title: "Effective Java",
+                  subtitle: "A Programming Language Guide",
+                  authors: ["Joshua Bloch"],
+                  publisher: "Addison-Wesley",
+                  publishedDate: "2018-01-06",
+                  pageCount: 416,
+                  categories: ["Computers"],
+                  industryIdentifiers: [
+                    { type: "ISBN_13", identifier: "9780134685991" },
+                    { type: "ISBN_10", identifier: "0134685997" },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("openlibrary.org/search.json")) {
+        return new Response(
+          JSON.stringify({
+            docs: [
+              {
+                title: "Effective Java",
+                author_name: ["Joshua Bloch"],
+                publisher: ["Addison-Wesley"],
+                first_publish_year: 2018,
+                number_of_pages_median: 416,
+                isbn: ["9780134685991"],
+                subject: ["Java (Computer program language)"],
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("openlibrary.org/isbn/")) {
+        return new Response(
+          JSON.stringify({
+            title: "Effective Java",
+            publish_places: ["Boston"],
+            edition_name: "3rd Edition",
+            number_of_pages: 416,
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    const res = await searchBooksPost(
+      new Request("http://localhost/api/books/search", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: "title_author_ai",
+          deepEnrich: true,
+          title: "Effective Java",
+          author: "Joshua Bloch",
+        }),
+      })
+    );
+
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as {
+      candidates: Array<{ verdict: string }>;
+      mergedMetadata: {
+        title: string;
+        isbn_13: string | null;
+        publisher_place: string | null;
+        edition: string | null;
+        page_count: number | null;
+      } | null;
+      providerStatuses: Array<{ provider: string; status: string }>;
+    };
+
+    expect(
+      calledUrls.some((u) => {
+        if (!u.includes("googleapis.com/books/v1/volumes")) return false;
+        const q = new URL(u).searchParams.get("q") ?? "";
+        return q.includes("intitle:Effective Java") && q.includes("inauthor:Joshua Bloch");
+      })
+    ).toBe(true);
+    expect(
+      calledUrls.some((u) => {
+        if (!u.includes("openlibrary.org/search.json")) return false;
+        const sp = new URL(u).searchParams;
+        return sp.get("title") === "Effective Java" && sp.get("author") === "Joshua Bloch";
+      })
+    ).toBe(true);
+
+    expect(data.candidates.length).toBeGreaterThan(0);
+    expect(data.mergedMetadata?.title).toBe("Effective Java");
+    expect(data.mergedMetadata?.isbn_13).toBe("9780134685991");
+    expect(data.mergedMetadata?.publisher_place).toBe("Boston");
+    expect(data.mergedMetadata?.edition).toBe("3rd Edition");
+    expect(data.mergedMetadata?.page_count).toBe(416);
+
+    fetchSpy.mockRestore();
   });
 });

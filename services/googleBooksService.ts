@@ -428,13 +428,23 @@ export async function lookupGoogleBooksByIsbn(
  */
 export async function searchGoogleBooks(
   query: string,
-  searchType: "title" | "author" | "publisher" | "isbn" | "edition" | "general" = "general"
+  searchType: "title" | "author" | "publisher" | "isbn" | "edition" | "general" = "general",
+  filters?: { title?: string; author?: string; publisher?: string; edition?: string }
 ): Promise<{ results: NormalizedBookMetadata[]; error?: string }> {
   const trimmed = query.trim();
-  if (!trimmed) return { results: [] };
+  const hasStructuredFilters = Boolean(filters?.title?.trim() || filters?.author?.trim());
+  if (!trimmed && !hasStructuredFilters) return { results: [] };
 
-  const prefix =
-    searchType === "title"
+  const structuredParts = [
+    filters?.title?.trim() ? `intitle:${filters.title.trim()}` : "",
+    filters?.author?.trim() ? `inauthor:${filters.author.trim()}` : "",
+    filters?.publisher?.trim() ? `inpublisher:${filters.publisher.trim()}` : "",
+    filters?.edition?.trim() ? filters.edition.trim() : "",
+  ].filter(Boolean);
+
+  const prefix = hasStructuredFilters
+    ? structuredParts.join(" ")
+    : searchType === "title"
       ? `intitle:${trimmed}`
       : searchType === "author"
         ? `inauthor:${trimmed}`
@@ -469,9 +479,34 @@ export async function searchGoogleBooks(
     }
 
     const data = (await response.json()) as { items?: GoogleVolumeItem[] };
-    const mapped = (data.items ?? [])
+    let mapped = (data.items ?? [])
       .map((item) => mapGoogleVolumeToMetadata(item))
       .filter((x): x is NormalizedBookMetadata => x !== null);
+
+    // Fallback to plain keyword query when strict intitle/inauthor operators yield 0 matches
+    if (mapped.length === 0 && hasStructuredFilters) {
+      const plainQuery = [filters?.title, filters?.author, filters?.edition]
+        .filter((s): s is string => Boolean(s?.trim()))
+        .join(" ")
+        .trim();
+      if (plainQuery && plainQuery !== prefix) {
+        const fallbackUrl = new URL("https://www.googleapis.com/books/v1/volumes");
+        fallbackUrl.searchParams.set("q", plainQuery);
+        fallbackUrl.searchParams.set("maxResults", "10");
+        if (apiKey) fallbackUrl.searchParams.set("key", apiKey);
+        let fbResp = await fetchWithRetry(fallbackUrl.toString());
+        if ((fbResp.status === 400 || fbResp.status === 401 || fbResp.status === 403) && apiKey) {
+          fallbackUrl.searchParams.delete("key");
+          fbResp = await fetchWithRetry(fallbackUrl.toString());
+        }
+        if (fbResp.ok) {
+          const fbData = (await fbResp.json()) as { items?: GoogleVolumeItem[] };
+          mapped = (fbData.items ?? [])
+            .map((item) => mapGoogleVolumeToMetadata(item))
+            .filter((x): x is NormalizedBookMetadata => x !== null);
+        }
+      }
+    }
 
     return { results: mapped };
   } catch (err) {

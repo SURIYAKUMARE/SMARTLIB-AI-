@@ -10,6 +10,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Loader2,
+  Sparkles,
 } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -179,6 +180,8 @@ export function BookDetailsForm({
   onSaveAndNext,
   onRescan,
   onCancel,
+  onAiAutoFillFromForm,
+  aiFillingFromForm = false,
   formErrors = {},
 }: {
   entry: ExcelBookEntry;
@@ -202,6 +205,8 @@ export function BookDetailsForm({
   onSaveAndNext?: () => void;
   onRescan?: () => void;
   onCancel?: () => void;
+  onAiAutoFillFromForm?: () => void;
+  aiFillingFromForm?: boolean;
   formErrors?: Partial<Record<keyof ExcelBookEntry, string>>;
 }) {
   const titleInputRef = React.useRef<HTMLInputElement | null>(null);
@@ -296,6 +301,27 @@ export function BookDetailsForm({
               <option value="pending_verification">Pending Verification</option>
               <option value="unmatched">Unmatched</option>
             </Select>
+            {onAiAutoFillFromForm && (
+              <Button
+                type="button"
+                size="sm"
+                disabled={
+                  aiFillingFromForm ||
+                  (!entry.title.trim() && !entry.author1.trim() && !entry.isbn13.trim())
+                }
+                onClick={onAiAutoFillFromForm}
+                className="bg-[#065F46] text-white hover:bg-[#064E3B]"
+              >
+                {aiFillingFromForm ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="h-3.5 w-3.5" />
+                )}
+                <span>
+                  {aiFillingFromForm ? "AI Filling..." : "AI Fill Details from Title & Author"}
+                </span>
+              </Button>
+            )}
             <Button
               type="button"
               size="sm"

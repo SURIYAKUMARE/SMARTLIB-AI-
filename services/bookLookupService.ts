@@ -442,13 +442,16 @@ export async function searchBooksByText(
   query: string,
   searchType: "title" | "author" | "publisher" | "isbn" | "edition" | "general" = "general",
   supabase?: SupabaseClient | null,
-  filters?: { edition?: string; publisher?: string }
+  filters?: { title?: string; author?: string; edition?: string; publisher?: string }
 ): Promise<{
   localResults: Array<NormalizedBookMetadata & { bookId: string }>;
   externalResults: NormalizedBookMetadata[];
   warnings: string[];
 }> {
-  const trimmed = query.trim();
+  const titleFilter = filters?.title?.trim() || "";
+  const authorFilter = filters?.author?.trim() || "";
+  const trimmed =
+    query.trim() || [titleFilter, authorFilter].filter(Boolean).join(" ").trim();
   if (!trimmed) {
     return { localResults: [], externalResults: [], warnings: [] };
   }
@@ -457,44 +460,60 @@ export async function searchBooksByText(
   const localResults: Array<NormalizedBookMetadata & { bookId: string }> = [];
 
   if (supabase) {
-    let dbQuery = supabase.from("books").select("*").limit(12);
-    if (searchType === "title") {
-      dbQuery = dbQuery.ilike("title", `%${trimmed}%`);
-    } else if (searchType === "author") {
-      dbQuery = dbQuery.contains("authors", [trimmed]);
+    let dbQuery = supabase.from("books").select("*");
+    if (titleFilter) {
+      dbQuery = dbQuery.ilike("title", `%${titleFilter}%`).limit(25);
+    } else if (searchType === "title") {
+      dbQuery = dbQuery.ilike("title", `%${trimmed}%`).limit(20);
+    } else if (searchType === "author" && !authorFilter) {
+      dbQuery = dbQuery.order("updated_at", { ascending: false }).limit(80);
     } else if (searchType === "publisher") {
-      dbQuery = dbQuery.ilike("publisher_name", `%${trimmed}%`);
+      dbQuery = dbQuery.ilike("publisher_name", `%${trimmed}%`).limit(20);
     } else if (searchType === "isbn") {
       const clean = trimmed.replace(/[^0-9Xx]/g, "");
-      dbQuery = dbQuery.or(`isbn_13.ilike.%${clean}%,isbn_10.ilike.%${clean}%`);
+      dbQuery = dbQuery.or(`isbn_13.ilike.%${clean}%,isbn_10.ilike.%${clean}%`).limit(20);
     } else if (searchType === "edition") {
-      dbQuery = dbQuery.ilike("edition", `%${trimmed}%`);
+      dbQuery = dbQuery.ilike("edition", `%${trimmed}%`).limit(20);
+    } else if (authorFilter) {
+      dbQuery = dbQuery.order("updated_at", { ascending: false }).limit(80);
     } else {
-      dbQuery = dbQuery.or(
-        `title.ilike.%${trimmed}%,publisher_name.ilike.%${trimmed}%,edition.ilike.%${trimmed}%`
-      );
+      dbQuery = dbQuery
+        .or(`title.ilike.%${trimmed}%,publisher_name.ilike.%${trimmed}%,edition.ilike.%${trimmed}%`)
+        .limit(20);
     }
 
     const { data } = await dbQuery;
+    const authorNeedle = (authorFilter || (searchType === "author" ? trimmed : "")).toLowerCase();
     for (const row of (data ?? []) as BookRecord[]) {
+      if (authorNeedle) {
+        const authorsArr = Array.isArray(row.authors) ? row.authors : [];
+        const hasAuthor = authorsArr.some((a) => String(a).toLowerCase().includes(authorNeedle));
+        if (!hasAuthor) continue;
+      }
       localResults.push({
         ...mapBookRecordToNormalized(row, "local_db"),
         bookId: row.id,
       });
+      if (localResults.length >= 12) break;
     }
   }
 
+  const lowerTrimmed = trimmed.toLowerCase();
   const combinedExternalQuery = [
     trimmed,
-    filters?.publisher ? filters.publisher.trim() : "",
-    filters?.edition ? filters.edition.trim() : "",
+    filters?.publisher && !lowerTrimmed.includes(filters.publisher.trim().toLowerCase())
+      ? filters.publisher.trim()
+      : "",
+    filters?.edition && !lowerTrimmed.includes(filters.edition.trim().toLowerCase())
+      ? filters.edition.trim()
+      : "",
   ]
     .filter(Boolean)
     .join(" ");
 
   const [googleSearch, openLibSearch, archiveSearch, crossrefSearch] = await Promise.all([
-    searchGoogleBooks(combinedExternalQuery, searchType),
-    searchOpenLibrary(combinedExternalQuery, searchType),
+    searchGoogleBooks(combinedExternalQuery, searchType, filters),
+    searchOpenLibrary(combinedExternalQuery, searchType, filters),
     searchInternetArchive(combinedExternalQuery, searchType),
     searchCrossref(combinedExternalQuery, searchType),
   ]);

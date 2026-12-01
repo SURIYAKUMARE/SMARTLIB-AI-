@@ -11,6 +11,7 @@ import {
   RotateCw,
   Camera,
   Upload,
+  Sparkles,
 } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
@@ -96,6 +97,8 @@ export function BookNotFoundPanel({
   onSelectResult,
   onApplyOcrExtraction,
   onSelectOnlineCandidate,
+  onAiTitleAuthorSearch,
+  aiSearching = false,
   onManualEntry,
   onSavePending,
 }: {
@@ -119,10 +122,17 @@ export function BookNotFoundPanel({
     candidate: SecondarySearchCandidate,
     extraction: OcrExtractionResult | null
   ) => void;
+  onAiTitleAuthorSearch?: (input: {
+    title: string;
+    author: string;
+    editionOrPublisher?: string;
+  }) => void;
+  aiSearching?: boolean;
   onManualEntry: () => void;
   onSavePending: () => void;
 }) {
   const [searchQuery, setSearchQuery] = React.useState("");
+  const [authorFilter, setAuthorFilter] = React.useState("");
   const [searchType, setSearchType] = React.useState<
     "title" | "author" | "publisher" | "isbn" | "edition" | "general"
   >("title");
@@ -328,61 +338,107 @@ export function BookNotFoundPanel({
 
       {/* Multi-field Alternative Search */}
       {showAltSearch && (
-        <form onSubmit={handleSearch} className="grid grid-cols-1 gap-2 sm:grid-cols-12">
-          <div className="sm:col-span-3">
-            <Select
-              aria-label="Alternative search field"
-              value={searchType}
-              onChange={(e) =>
-                setSearchType(
-                  e.target.value as
-                    | "title"
-                    | "author"
-                    | "publisher"
-                    | "isbn"
-                    | "edition"
-                    | "general"
-                )
-              }
-            >
-              <option value="title">Search by Title</option>
-              <option value="author">Search by Author</option>
-              <option value="publisher">Search by Publisher</option>
-              <option value="isbn">Search by ISBN</option>
-              <option value="edition">Search by Edition</option>
-              <option value="general">All Fields</option>
-            </Select>
+        <form onSubmit={handleSearch} className="space-y-2">
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+            <div className="sm:col-span-2">
+              <Select
+                aria-label="Alternative search field"
+                value={searchType}
+                onChange={(e) =>
+                  setSearchType(
+                    e.target.value as
+                      | "title"
+                      | "author"
+                      | "publisher"
+                      | "isbn"
+                      | "edition"
+                      | "general"
+                  )
+                }
+              >
+                <option value="title">Title</option>
+                <option value="author">Author</option>
+                <option value="publisher">Publisher</option>
+                <option value="isbn">ISBN</option>
+                <option value="edition">Edition</option>
+                <option value="general">All</option>
+              </Select>
+            </div>
+            <div className="sm:col-span-4">
+              <Input
+                ref={searchInputRef}
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder={
+                  searchType === "author" ? "Enter author name..." : "Book title / query..."
+                }
+                className="bg-white"
+              />
+            </div>
+            <div className="sm:col-span-4">
+              <Input
+                value={authorFilter}
+                onChange={(e) => setAuthorFilter(e.target.value)}
+                aria-label="Alternative Search Author"
+                placeholder="Author name (for Title + Author AI)"
+                className="bg-white"
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <Input
+                value={editionFilter}
+                onChange={(e) => setEditionFilter(e.target.value)}
+                placeholder="Edition (opt.)"
+                className="bg-white"
+              />
+            </div>
           </div>
-          <div className="sm:col-span-5">
-            <Input
-              ref={searchInputRef}
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Enter title, author, publisher, or ISBN..."
-              className="bg-white"
-            />
-          </div>
-          <div className="sm:col-span-2">
-            <Input
-              value={editionFilter}
-              onChange={(e) => setEditionFilter(e.target.value)}
-              placeholder="Edition (opt.)"
-              className="bg-white"
-            />
-          </div>
-          <div className="sm:col-span-2">
+          <div className="flex flex-wrap gap-2">
             <Button
               type="submit"
-              disabled={searching || !searchQuery.trim()}
-              className="w-full"
+              variant="outline"
+              disabled={searching || (!searchQuery.trim() && !authorFilter.trim())}
+              className="bg-white"
+              onClick={(e) => {
+                if (!searchQuery.trim() && authorFilter.trim()) {
+                  e.preventDefault();
+                  setSearchQuery(authorFilter.trim());
+                  setSearchType("author");
+                  void runSearch(authorFilter.trim(), "author");
+                }
+              }}
             >
               {searching ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
               ) : (
                 <Search className="h-4 w-4" />
               )}
-              <span>Search</span>
+              <span>Search Catalogue List</span>
             </Button>
+            {onAiTitleAuthorSearch && (
+              <Button
+                type="button"
+                disabled={aiSearching || (!searchQuery.trim() && !authorFilter.trim())}
+                onClick={() =>
+                  onAiTitleAuthorSearch({
+                    title: searchType === "author" ? "" : searchQuery.trim(),
+                    author:
+                      authorFilter.trim() ||
+                      (searchType === "author" ? searchQuery.trim() : ""),
+                    editionOrPublisher: editionFilter.trim() || undefined,
+                  })
+                }
+                className="bg-[#065F46] text-white hover:bg-[#064E3B]"
+                title="Run AI Research using Title & Author and auto-fill all 24 Excel fields"
+              >
+                {aiSearching ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Sparkles className="h-4 w-4" />
+                )}
+                <span>{aiSearching ? "AI Researching..." : "AI Search & Fill All Details"}</span>
+              </Button>
+            )}
           </div>
         </form>
       )}

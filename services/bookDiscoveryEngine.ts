@@ -4,6 +4,7 @@ import type {
   DiscoverySessionSnapshot,
   DiscoveryStageKey,
   DiscoveryStageStatus,
+  FieldProvenance,
   LookupStatus,
   MetadataSource,
   NormalizedBookMetadata,
@@ -947,18 +948,58 @@ export async function discoverBookPipeline(options: {
   return await finalizeAndPersist("completed", finalRes);
 }
 
+function isSameBookAsAnchor(
+  anchor: NormalizedBookMetadata,
+  candidate: NormalizedBookMetadata
+): boolean {
+  if (anchor.isbn_13 && candidate.isbn_13 && anchor.isbn_13 !== candidate.isbn_13) {
+    return false;
+  }
+  const norm = (v?: string | null) =>
+    (v ?? "")
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  const aTitle = norm(anchor.title);
+  const cTitle = norm(candidate.title);
+  if (aTitle && cTitle && aTitle !== cTitle) {
+    const aTokens = new Set(aTitle.split(" ").filter((t) => t.length > 2));
+    const cTokens = cTitle.split(" ").filter((t) => t.length > 2);
+    const overlap = cTokens.filter((t) => aTokens.has(t)).length;
+    if (aTokens.size > 0 && overlap / Math.max(aTokens.size, cTokens.length || 1) < 0.45) {
+      return false;
+    }
+  }
+  const aAuth = norm(anchor.authors?.[0]);
+  const cAuth = norm(candidate.authors?.[0]);
+  if (aAuth && cAuth) {
+    const aParts = aAuth.split(" ").filter((t) => t.length > 1);
+    const cParts = new Set(cAuth.split(" ").filter((t) => t.length > 1));
+    const authMatch = aParts.some((p) => cParts.has(p));
+    if (!authMatch) return false;
+  }
+  return true;
+}
+
 /**
- * Mandatory Secondary Online Search executed automatically after cover/title-page photo extraction.
- * Compares online candidates strictly against the captured physical book details to avoid wrong editions.
+ * Mandatory Secondary Online Search executed automatically after cover/title-page photo extraction
+ * OR explicit Title + Author AI Research (`title_author_ai` mode).
+ * Compares online candidates strictly against captured/entered details to avoid wrong editions
+ * and synthesizes complete field provenance across verified providers.
  */
 export async function searchOnlineAfterPhotoCapture(options: {
   captured: CapturedBookReference;
+  deepEnrich?: boolean;
   supabase?: SupabaseClient | null;
   actorId?: string | null;
   signal?: AbortSignal;
 }): Promise<{
   queriesExecuted: string[];
   candidates: SecondarySearchCandidate[];
+  mergedMetadata: NormalizedBookMetadata | null;
+  fieldProvenance: Record<string, FieldProvenance>;
+  sourceReferences: SourceReference[];
   providerStatuses: ProviderStatus[];
   warnings: string[];
   operatingMode: "free" | "advanced_ai";
@@ -982,11 +1023,21 @@ export async function searchOnlineAfterPhotoCapture(options: {
     return {
       queriesExecuted: [],
       candidates: [],
+      mergedMetadata: null,
+      fieldProvenance: {},
+      sourceReferences: [],
       providerStatuses: [],
-      warnings: ["No searchable title, author, or ISBN extracted from images yet."],
+      warnings: ["Enter a book Title, Author, or ISBN first to search online & AI sources."],
       operatingMode: policy.mode,
     };
   }
+
+  const structuredFilters = {
+    title: options.captured.title ?? undefined,
+    author: options.captured.authors?.[0] ?? undefined,
+    edition: options.captured.edition ?? undefined,
+    publisher: options.captured.publisher ?? undefined,
+  };
 
   // Primary free searches across Local DB + Google Books + Open Library + IA/Crossref
   const primaryQuery =
@@ -994,18 +1045,22 @@ export async function searchOnlineAfterPhotoCapture(options: {
     [options.captured.title, options.captured.authors?.[0]].filter(Boolean).join(" ") ||
     queries[0];
 
+  const primaryType = options.captured.isbn13
+    ? "isbn"
+    : options.captured.title && !options.captured.authors?.[0]
+      ? "title"
+      : !options.captured.title && options.captured.authors?.[0]
+        ? "author"
+        : "general";
+
   const [catalogueRes, extraGb, extraOl] = await Promise.all([
-    searchBooksByText(
-      primaryQuery,
-      options.captured.isbn13 ? "isbn" : "title",
-      options.supabase,
-      {
-        edition: options.captured.edition ?? undefined,
-        publisher: options.captured.publisher ?? undefined,
-      }
-    ),
-    queries[1] ? searchGoogleBooks(queries[1], "general") : Promise.resolve({ results: [] }),
-    queries[1] ? searchOpenLibrary(queries[1], "general") : Promise.resolve({ results: [] }),
+    searchBooksByText(primaryQuery, primaryType, options.supabase, structuredFilters),
+    queries[1]
+      ? searchGoogleBooks(queries[1], "general", structuredFilters)
+      : Promise.resolve({ results: [] }),
+    queries[1]
+      ? searchOpenLibrary(queries[1], "general", structuredFilters)
+      : Promise.resolve({ results: [] }),
   ]);
 
   for (const loc of catalogueRes.localResults) {
@@ -1024,14 +1079,27 @@ export async function searchOnlineAfterPhotoCapture(options: {
   warnings.push(...catalogueRes.warnings);
 
   providerStatuses.push({
+    provider: "local_db",
+    label: "Local Library DB",
+    status: catalogueRes.localResults.length > 0 ? "found" : "not_found",
+  });
+  providerStatuses.push({
     provider: "google_books",
-    label: "Google Books (Secondary)",
-    status: extraGb.results.length > 0 || catalogueRes.externalResults.some((e) => e.metadata_source === "google_books") ? "found" : "not_found",
+    label: "Google Books",
+    status:
+      extraGb.results.length > 0 ||
+      catalogueRes.externalResults.some((e) => e.metadata_source === "google_books")
+        ? "found"
+        : "not_found",
   });
   providerStatuses.push({
     provider: "open_library",
-    label: "Open Library (Secondary)",
-    status: extraOl.results.length > 0 || catalogueRes.externalResults.some((e) => e.metadata_source === "open_library") ? "found" : "not_found",
+    label: "Open Library",
+    status:
+      extraOl.results.length > 0 ||
+      catalogueRes.externalResults.some((e) => e.metadata_source === "open_library")
+        ? "found"
+        : "not_found",
   });
 
   // Google Web Search (Custom Search API when configured)
@@ -1063,14 +1131,14 @@ export async function searchOnlineAfterPhotoCapture(options: {
       }
       providerStatuses.push({
         provider: "google_search",
-        label: "Google Search (Secondary)",
+        label: "Google Search",
         status: toProviderStatusValue(gsRes.status),
         message: gsRes.error,
       });
     }
   }
 
-  // Gemini Search Grounding (Secondary enrichment)
+  // Gemini Search Grounding (Secondary / Title+Author AI enrichment)
   if (cfg.enableGeminiSearch && cfg.geminiApiKey) {
     const budget = await canUseProviderWithinBudget({
       provider: "gemini_research",
@@ -1085,7 +1153,20 @@ export async function searchOnlineAfterPhotoCapture(options: {
         knownAuthor: options.captured.authors?.[0],
         knownPublisher: options.captured.publisher,
         knownEdition: options.captured.edition,
-        missingFields: ["Page Count", "Publication Year", "Publisher Place", "Subjects"],
+        missingFields: [
+          "Subtitle",
+          "ISBN-13",
+          "ISBN-10",
+          "All Authors",
+          "Page Count",
+          "Edition",
+          "Volume",
+          "Publisher Name",
+          "Publication Year",
+          "Publisher Place",
+          "Subjects",
+          "Keywords",
+        ],
         queries,
         signal: options.signal,
       });
@@ -1107,7 +1188,7 @@ export async function searchOnlineAfterPhotoCapture(options: {
       }
       providerStatuses.push({
         provider: "gemini_research",
-        label: "Gemini Grounding (Secondary)",
+        label: "Gemini AI Research",
         status: toProviderStatusValue(gemRes.status),
         message: gemRes.error,
       });
@@ -1129,7 +1210,20 @@ export async function searchOnlineAfterPhotoCapture(options: {
         knownAuthor: options.captured.authors?.[0],
         knownPublisher: options.captured.publisher,
         knownEdition: options.captured.edition,
-        missingFields: ["Page Count", "Publication Year", "Publisher Place", "Subjects"],
+        missingFields: [
+          "Subtitle",
+          "ISBN-13",
+          "ISBN-10",
+          "All Authors",
+          "Page Count",
+          "Edition",
+          "Volume",
+          "Publisher Name",
+          "Publication Year",
+          "Publisher Place",
+          "Subjects",
+          "Keywords",
+        ],
         queries,
         signal: options.signal,
       });
@@ -1151,16 +1245,15 @@ export async function searchOnlineAfterPhotoCapture(options: {
       }
       providerStatuses.push({
         provider: "openai_research",
-        label: "OpenAI Research (Secondary)",
+        label: "OpenAI Web Research",
         status: toProviderStatusValue(oaiRes.status),
         message: oaiRes.error,
       });
     }
   }
 
-  // Deduplicate & score against physical captured edition
-  const seen = new Set<string>();
-  const evaluated: SecondarySearchCandidate[] = [];
+  // Score initial matches against physical/entered reference; if ISBN was newly discovered during
+  // Title+Author search, enrich via Open Library Edition & LoC/Crossref/WorldCat/IA for complete fields.
   const verdictRank = {
     exact_edition_match: 0,
     partial_match: 1,
@@ -1168,10 +1261,48 @@ export async function searchOnlineAfterPhotoCapture(options: {
     edition_mismatch: 3,
   };
 
+  if (options.deepEnrich && !options.captured.isbn13 && !options.signal?.aborted) {
+    const preScored = rawMatches
+      .map((item) => evaluateEditionMatch(item.meta, options.captured, item.url))
+      .sort((a, b) => verdictRank[a.verdict] - verdictRank[b.verdict]);
+    const discoveredIsbn = preScored.find(
+      (c) => c.verdict !== "edition_mismatch" && c.metadata.isbn_13
+    )?.metadata.isbn_13;
+
+    if (discoveredIsbn) {
+      const [olByIsbn, gbByIsbn, extraCat] = await Promise.all([
+        lookupOpenLibraryByIsbn(discoveredIsbn),
+        lookupGoogleBooksByIsbn(discoveredIsbn),
+        searchAdditionalCatalogues({
+          isbn13: discoveredIsbn,
+          isbn10: null,
+          signal: options.signal,
+        }),
+      ]);
+      if (olByIsbn.metadata) {
+        rawMatches.push({
+          meta: olByIsbn.metadata,
+          url: `https://openlibrary.org/isbn/${discoveredIsbn}`,
+        });
+      }
+      if (gbByIsbn.metadata) {
+        rawMatches.push({
+          meta: gbByIsbn.metadata,
+          url: `https://books.google.com/books?vid=ISBN${discoveredIsbn}`,
+        });
+      }
+      for (const c of extraCat.candidates) {
+        rawMatches.push({ meta: c.metadata, url: c.sourceUrl });
+      }
+    }
+  }
+
+  // Deduplicate & score against entered / physical captured edition
+  const seen = new Set<string>();
+  const evaluated: SecondarySearchCandidate[] = [];
+
   for (const item of rawMatches) {
-    const key =
-      item.meta.isbn_13 ??
-      `${item.meta.title.toLowerCase()}::${item.meta.publisher_name?.toLowerCase() ?? ""}::${item.meta.metadata_source}`;
+    const key = `${item.meta.isbn_13 ?? ""}::${item.meta.title.toLowerCase()}::${item.meta.publisher_name?.toLowerCase() ?? ""}::${item.meta.metadata_source}`;
     if (seen.has(key)) continue;
     seen.add(key);
     const scored = evaluateEditionMatch(item.meta, options.captured, item.url);
@@ -1181,9 +1312,34 @@ export async function searchOnlineAfterPhotoCapture(options: {
 
   evaluated.sort((a, b) => verdictRank[a.verdict] - verdictRank[b.verdict]);
 
+  const anchor = evaluated.find((c) => c.verdict !== "edition_mismatch") ?? evaluated[0] ?? null;
+  const mergeGroup: ProvenanceCandidate[] = anchor
+    ? evaluated
+        .filter(
+          (c) =>
+            c.verdict !== "edition_mismatch" &&
+            isSameBookAsAnchor(anchor.metadata, c.metadata)
+        )
+        .map((c) => ({
+          metadata: c.metadata,
+          sourceUrl: c.sourceUrl ?? c.metadata.sourceUrls?.[0]?.url,
+          evidence: c.matchReasons.join("; ") || c.metadata.description || undefined,
+          isVerifiedSource:
+            c.metadata.metadata_source === "local_db" ||
+            c.metadata.metadata_source === "open_library" ||
+            c.metadata.metadata_source === "library_of_congress" ||
+            c.metadata.metadata_source === "worldcat",
+        }))
+    : [];
+
+  const aggregated = aggregateDiscoveryMetadata(mergeGroup);
+
   return {
     queriesExecuted: queries,
     candidates: evaluated,
+    mergedMetadata: aggregated.metadata,
+    fieldProvenance: aggregated.fieldProvenance,
+    sourceReferences: aggregated.sourceReferences,
     providerStatuses,
     warnings: Array.from(new Set(warnings)),
     operatingMode: policy.mode,
