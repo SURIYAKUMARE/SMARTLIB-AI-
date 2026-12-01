@@ -18,6 +18,7 @@ import {
   looksLikePriceOrMrp,
   looksLikePromotionalSlogan,
   parseEditionAndReprintYears,
+  photoTitleConflictsWithCredit,
   sanitizeAuthorCandidates,
   splitTitleAndSubtitle,
   stripAuthorIndicatorPrefix,
@@ -256,15 +257,20 @@ function extractPublisherAndPlace(pages: OcrPageInput[]): {
 
   for (const page of ordered) {
     if (!publisherName) {
+      const cleanImprint = (value: string) => value.replace(/\b(publishers?|press|publications?)\s+of\s*$/i, "$1").trim();
       const pubMatch = page.text.match(
-        /(?:Published\s+by|Publishers?\s*[:\-]|Imprint\s*[:\-])\s*([^\n\r.;]{3,90})/i
+        /^[ \t]*(?:Published[ \t]+by|Publishers?[ \t]*[:\-]|Imprint[ \t]*[:\-])([ \t][^\r\n]*)?(?:\r?\n[ \t]*([^\r\n]+))?/im
       );
-      if (pubMatch?.[1] && !/^(?:printed|distributed)\b/i.test(pubMatch[1].trim())) {
+      const inlineImprint = pubMatch?.[1]?.replace(/^[\s.:|]+/, "").trim() ?? "";
+      const nextLineImprint = pubMatch?.[2]?.trim() ?? "";
+      const imprint = INDIC_PUBLISHER_RX.test(nextLineImprint) && !INDIC_PUBLISHER_RX.test(inlineImprint)
+        ? nextLineImprint : inlineImprint || nextLineImprint;
+      if (/\p{L}{3}/u.test(imprint) && !/^(?:printed|distributed)\b/i.test(imprint) && imprint.length <= 90) {
         publisherName = {
-          value: pubMatch[1].trim(),
+          value: cleanImprint(imprint),
           confidence: toConfidenceLevel(page.confidence),
           sourcePage: page.pageType,
-          originalOcrText: pubMatch[0],
+          originalOcrText: pubMatch?.[0],
           evidence: `Publisher label on ${page.pageType.replace(/_/g, " ")}`,
         };
       } else {
@@ -274,12 +280,12 @@ function extractPublisherAndPlace(pages: OcrPageInput[]): {
           .find(
             (l) =>
               INDIC_PUBLISHER_RX.test(l) &&
-              !/^(?:printed\s+(?:by|at)|distributed\s+by|sold\s+by)\b/i.test(l) &&
+              !/^(?:printed\s+(?:by|at)|distributed\s+by|sold\s+by|email|phone|cell|web)\b|@|https?:\/\//i.test(l) &&
               l.length <= 90
           );
         if (lineMatch) {
           publisherName = {
-            value: lineMatch.replace(/^(?:published\s+by|©\s*\d{4})\s+/i, "").trim(),
+            value: cleanImprint(lineMatch.replace(/^(?:published\s+by|©\s*\d{4})\s+/i, "")),
             confidence: toConfidenceLevel(page.confidence, -5),
             sourcePage: page.pageType,
             originalOcrText: lineMatch,
@@ -524,6 +530,36 @@ function splitAuthorNames(raw: string): string[] {
     .filter((s) => s.length >= 2 && s.length <= 80);
 }
 
+function identityFromMatchingCopyrightAndBackCover(pages: OcrPageInput[]) {
+  const copyright = pages.find((page) => page.pageType === "copyright_page");
+  const backCover = pages.find((page) => page.pageType === "back_cover");
+  if (!copyright || !backCover || !/\b(?:ISBN|edition|copyright)\b/i.test(copyright.text)) return;
+
+  const headerLines = copyright.text.split(/\r?\n/).filter((line) => line.trim()).slice(0, 5);
+  for (const header of headerLines) {
+    const title = header.trim().replace(/[^\p{L}\p{M}\p{N})!?]+$/u, "");
+    if (!/^\p{L}[\p{L}\p{M}\p{N} &'’–-]{4,100}$/u.test(title) || looksLikeCopyrightOrNoise(title)) continue;
+    const matchingRow = backCover.text.split(/\r?\n/).find((line) => {
+      const row = line.trim().replace(/^\W*\d{1,3}[\s.|)]+/, "").trim();
+      return row.toLowerCase().startsWith(`${title.toLowerCase()} `) &&
+        /^(?:Dr|Prof)\.?\s+\p{L}/iu.test(row.slice(title.length).trim());
+    });
+    if (!matchingRow) continue;
+    const credit = matchingRow.slice(matchingRow.toLowerCase().indexOf(title.toLowerCase()) + title.length)
+      .trim().replace(/[^\p{L}\p{M}.]+$/u, "");
+    return {
+      title: {
+        value: title,
+        confidence: "medium" as const,
+        sourcePage: "copyright_page" as const,
+        originalOcrText: header.trim(),
+        evidence: "Copyright title corroborated by the same title on the back cover",
+      },
+      authors: splitAuthorNames(credit).filter((name) => /^(?:Dr|Prof)\.?\s+\p{L}[\p{L}\p{M}. '\u2019-]*$/iu.test(name)),
+    };
+  }
+}
+
 function effectiveSourcePage(pages: OcrPageInput[]): OcrPageType {
   return (
     pages.find((p) => p.pageType === "title_page")?.pageType ??
@@ -551,7 +587,10 @@ function extractSemanticTitleAuthorsAndRoles(pages: OcrPageInput[]): {
 
   const effectivePages = primaryPages.length > 0 ? primaryPages : pages;
 
-  const explicitAuthors: string[] = [];
+  const classifiedPages = effectivePages.map((page) => ({ page, lines: buildClassifiedLines(page) }));
+  const explicitAuthors = classifiedPages.flatMap(({ lines }) =>
+    lines.filter((line) => line.role === "author").flatMap((line) => splitAuthorNames(line.text))
+  );
   const editors: string[] = [];
   const translators: string[] = [];
   let seriesName: OcrFieldResult | undefined;
@@ -562,13 +601,9 @@ function extractSemanticTitleAuthorsAndRoles(pages: OcrPageInput[]): {
   const inferredCoverAuthors: string[] = [];
   let ambiguousTitleAuthor = false;
 
-  for (const page of effectivePages) {
-    const classified = buildClassifiedLines(page);
-
+  for (const { page, lines: classified } of classifiedPages) {
     for (const line of classified) {
       if (line.role === "author") {
-        const cleaned = splitAuthorNames(line.text);
-        explicitAuthors.push(...cleaned);
         authorsConfidence = authorsConfidence ?? toConfidenceLevel(line.confidence);
       } else if (line.role === "editor") {
         editors.push(...splitAuthorNames(stripNonAuthorIndicatorPrefix(line.text)));
@@ -591,9 +626,15 @@ function extractSemanticTitleAuthorsAndRoles(pages: OcrPageInput[]): {
         page.pageType === "front_cover" ||
         primaryPages.length === 0)
     ) {
-      const candidates = classified.filter((l) => l.role === "candidate");
+      const candidates = classified.filter(
+        (line) => line.role === "candidate" &&
+          !/^(?:department\s+of|professor\b|head\s+of|(?:assistant|associate)\s+professor\b)|\binstitute\s+of\b/i.test(line.text) &&
+          !photoTitleConflictsWithCredit(line.text, explicitAuthors)
+      );
       if (candidates.length === 1) {
         const only = candidates[0];
+        const scores = scoreAuthorVsTitleLikelihood(only);
+        if (scores.authorScore >= 50 && scores.authorScore > scores.titleScore) continue;
         const split = splitTitleAndSubtitle(only.text);
         chosenTitle = {
           value: split.title,
@@ -622,6 +663,7 @@ function extractSemanticTitleAuthorsAndRoles(pages: OcrPageInput[]): {
           (a, b) => b.titleScore - b.authorScore - (a.titleScore - a.authorScore)
         );
         const topPick = bestTitleRanked[0];
+        if (topPick.authorScore >= 50 && topPick.authorScore > topPick.titleScore) continue;
 
         if (explicitAuthors.length === 0) {
           const authorCandidates = scored
@@ -657,6 +699,7 @@ function extractSemanticTitleAuthorsAndRoles(pages: OcrPageInput[]): {
           const sizeRatio = nextCandidate.line.height / Math.max(1, topPick.line.height);
           if (
             !nextIsSubheading &&
+            (page.lines?.some((line) => line.bbox) || explicitAuthors.length > 0) &&
             sizeRatio >= 0.85 &&
             sizeRatio <= 1.18 &&
             !rawTitleText.includes(":") &&
@@ -725,6 +768,17 @@ function extractSemanticTitleAuthorsAndRoles(pages: OcrPageInput[]): {
     authorsConfidence = "low";
   }
 
+  const matchedIdentity = identityFromMatchingCopyrightAndBackCover(pages);
+  if (matchedIdentity && (!chosenTitle || chosenTitle.confidence === "low" ||
+    matchedIdentity.title.value.toLowerCase().includes(chosenTitle.value.toLowerCase()))) {
+    if (chosenTitle?.value.toLowerCase() !== matchedIdentity.title.value.toLowerCase()) chosenSubtitle = undefined;
+    chosenTitle = matchedIdentity.title;
+    if (sanitizedAuthors.authors.length === 0 || authorsConfidence === "low") {
+      sanitizedAuthors.authors = matchedIdentity.authors;
+      authorsConfidence = "medium";
+    }
+  }
+
   return {
     title: chosenTitle,
     subtitle: chosenSubtitle,
@@ -742,7 +796,7 @@ function extractPrintedMrp(pages: OcrPageInput[]): string | null {
     if (page.pageType === "purchase_invoice") continue;
     const mrpMatch = page.text.match(
       /(?:M\.?R\.?P\.?|Retail\s+Price|Printed\s+Price|List\s+Price)\s*[:.]?\s*(?:Rs\.?|INR|₹|\$|£|EUR)?\s*(\d+(?:[.,]\d{1,2})?)/i
-    );
+    ) ?? page.text.match(/^[ \t]*Price[ \t.:]*(?:Rs\.?|INR|₹|\$|£|EUR)[ \t]*\d+(?:[.,]\d{1,2})?/im);
     if (mrpMatch?.[0]) {
       return mrpMatch[0].replace(/\s+/g, " ").trim();
     }
@@ -836,9 +890,9 @@ function extractSubjectsAndKeywords(pages: OcrPageInput[]): {
   let conf = 75;
 
   for (const page of ordered) {
-    const cipMatches = page.text.matchAll(
-      /\b\d+\.\s+([A-Z][A-Za-z0-9\s(),\-]{3,60}?)(?=\s+\d+\.|\r?\n|$)/g
-    );
+    const cipMatches = page.pageType === "copyright_page" && /catalogu?ing[ -]+in[ -]+publication/i.test(page.text)
+      ? page.text.matchAll(/\b\d+\.\s+([A-Z][A-Za-z0-9 \t(),\-]{3,60}?)(?=\s+\d+\.|\r?\n|$)/g)
+      : [];
     for (const m of cipMatches) {
       if (m[1]) {
         collected.push(m[1].trim());
@@ -969,7 +1023,7 @@ export function parseOcrBookPages(pages: OcrPageInput[]): OcrExtractionResult {
 
   for (const p of copyrightFirst) {
     if (!publisherYear || !reprintYear) {
-      const years = parseEditionAndReprintYears(p.text);
+      const years = parseEditionAndReprintYears(p.text, true);
       if (!publisherYear && years.publicationYear) {
         publisherYear = {
           value: years.publicationYear,

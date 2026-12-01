@@ -39,6 +39,35 @@ describe("SmartLib AI Book Identification & Verification Pipeline (v2.0)", () =>
     else delete process.env.OPENAI_API_KEY;
   });
 
+  it("uses an explicit author credit on another page to exclude that name from the title", () => {
+    const extraction = parseOcrBookPages([
+      { pageType: "title_page", text: "R. Kumar", confidence: 96, rotationApplied: 0 },
+      { pageType: "front_cover", text: "Stone Lanterns", confidence: 90, rotationApplied: 0 },
+      { pageType: "copyright_page", text: "Written by R Kumar\nCopyright 2021", confidence: 95, rotationApplied: 0 },
+    ]);
+    expect(extraction.title?.value).toBe("Stone Lanterns");
+    expect(extraction.title?.sourcePage).toBe("front_cover");
+    expect(extraction.authors).toEqual(["R Kumar"]);
+    expect(extraction.publisherYear?.value).toBe("2021");
+  });
+
+  it("uses a corroborated copyright title and excludes other books and publisher contact details", () => {
+    const extraction = parseOcrBookPages([
+      { pageType: "title_page", text: "ANALYTICS\nDepartment of Artificial Intelligence and Data Science", confidence: 75, rotationApplied: 90 },
+      { pageType: "front_cover", text: "R - 2021", confidence: 75, rotationApplied: 0 },
+      { pageType: "copyright_page", text: "BUSINESS ANALYTICS ‘\nFirst Edition : January 2024\nPublished by . as\nSRUTHI PUBLISHERS of\nVanagaram, Chennai-600 095.\nPrice Rs.410/-", confidence: 80, rotationApplied: 90 },
+      { pageType: "back_cover", text: "OUR OTHER BOOKS R-2021\n1. Theory of Computations Dr. C. Kavitha\n15 Business Analytics Dr. S. Padma Priya\nEmail: publisher@example.com", confidence: 90, rotationApplied: 0 },
+    ]);
+    expect(extraction.title?.value).toBe("BUSINESS ANALYTICS");
+    expect(extraction.authors).toEqual(["Dr. S. Padma Priya"]);
+    expect(extraction.publisherName?.value).toBe("SRUTHI PUBLISHERS");
+    expect(extraction.publisherYear?.value).toBe("2024");
+    expect(extraction.subjectName).toBeUndefined();
+    expect(extraction.keywords).toEqual([]);
+    expect(extraction.detectedMrp).toContain("410");
+    expect(extraction.invoicePrice).toBeUndefined();
+  });
+
   it("1. separates author name appearing LARGER & ABOVE small book title on cover", () => {
     const extraction = parseOcrBookPages([
       {

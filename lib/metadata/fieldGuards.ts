@@ -15,7 +15,7 @@ const NON_AUTHOR_ROLE_PREFIX_RX =
   /^\s*(?:edited\s+by|editor[s]?|ed\.?\s*by|compiled\s+by|translated\s+by|translator[s]?|trans\.?\s*by|reviewed\s+by|reviewer[s]?|foreword\s+by|preface\s+by|introduction\s+by|illustrated\s+by|illustrator[s]?|cover\s+design\s+by|பதிப்பாசிரியர்|தொகுப்பாளர்|மொழிபெயர்ப்பு|अनुवादक|संपादक)\s*[:\-]?\s*/iu;
 
 const AUTHOR_ROLE_PREFIX_RX =
-  /^\s*(?:authored\s+by|written\s+by|authors?|by|ஆசிரியர்|எழுதியவர்|நூலாசிரியர்|लेखक)\s*[:\-]?\s*/iu;
+  /^\s*(?:authored\s+by|written\s+by|authors?|by|ஆசிரியர்|எழுதியவர்|நூலாசிரியர்|लेखक)(?=\s|[:\-–—]|$)\s*[:\-–—]?\s*/iu;
 
 const PROMOTIONAL_SLOGAN_RX =
   /^(?:(?:a\s+)?#?1\s+(?:new\s+york\s+times\s+|international\s+|national\s+)?bestseller|bestseller|over\s+\d+[\w\s,+]*copies\s+sold|strictly\s+(?:as\s+per|according\s+to)\s+[\w\s]+syllabus|revised\s*(?:&|and)\s*enlarged|fully\s+revised|now\s+with\s+|includes\s+(?:free|online|cd|dvd|answers)|winner\s+of\s+the|all\s+rights\s+reserved|for\s+sale\s+in\s+india\s+only|low\s+price\s+edition|international\s+student\s+edition|special\s+indian\s+edition|free\s+sample|not\s+for\s+sale)\b/i;
@@ -161,7 +161,7 @@ export function sanitizeAuthorCandidates(
 /**
  * Distinguishes edition publication year from reprint / impression year in copyright text.
  */
-export function parseEditionAndReprintYears(text: string): {
+export function parseEditionAndReprintYears(text: string, explicitOnly = false): {
   publicationYear: string | null;
   reprintYear: string | null;
 } {
@@ -189,7 +189,7 @@ export function parseEditionAndReprintYears(text: string): {
   }
 
   // Fallback to standalone 4-digit year only on lines that are NOT reprint lines
-  if (!publicationYear) {
+  if (!publicationYear && !explicitOnly) {
     for (const line of lines) {
       if (/\b(?:reprint(?:ed)?|impression|printing)\b/i.test(line)) continue;
       const y = line.match(/\b(19[5-9]\d|20[0-3]\d)\b/);
@@ -229,9 +229,20 @@ export function splitTitleAndSubtitle(
 function comparableName(v?: string | null): string {
   return (v ?? "")
     .toLowerCase()
-    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .normalize("NFC")
+    .replace(/[^\p{L}\p{M}\p{N}\s]/gu, " ")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+export function photoTitleConflictsWithCredit(title: string, credits: string[]): boolean {
+  const normalizedTitle = comparableName(title).replace(/\s/g, "");
+  return (
+    AUTHOR_ROLE_PREFIX_RX.test(title) ||
+    looksLikeNonAuthorRoleCredit(title) ||
+    (normalizedTitle.length > 0 &&
+      credits.some((credit) => comparableName(credit).replace(/\s/g, "") === normalizedTitle))
+  );
 }
 
 /**

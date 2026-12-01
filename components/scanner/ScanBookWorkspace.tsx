@@ -30,6 +30,7 @@ import {
   saveOfflineDraft,
 } from "@/services/offlineSyncService";
 import { mergeMultipleMetadata } from "@/lib/metadata/normalize";
+import { photoTitleConflictsWithCredit } from "@/lib/metadata/fieldGuards";
 import { ocrExtractionToNormalizedMetadata } from "@/services/bookOcrParser";
 import type {
   BarcodeFormat,
@@ -431,83 +432,38 @@ export function ScanBookWorkspace({
     settings,
   ]);
 
-  const handleSelectOnlineCandidate = React.useCallback(
-    (candidate: SecondarySearchCandidate, extraction: OcrExtractionResult | null) => {
-      const ocrMeta = extraction ? ocrExtractionToNormalizedMetadata(extraction) : null;
-      // Verified online catalogue record takes precedence over raw OCR; physical vision/copyright fills gaps.
-      const merged =
-        mergeMultipleMetadata([candidate.metadata, ocrMeta]) ?? candidate.metadata;
+  const handleApplyOcrExtraction = React.useCallback(
+    (extraction: OcrExtractionResult, candidate?: SecondarySearchCandidate) => {
+      if (extraction.coverMismatchDetected) return;
+      const preserveManual = manuallyEditedFields.size > 0;
+      preserveEditedNextRef.current = false;
 
-      if (extraction?.combinedText) {
-        setLastOcrTextHint(extraction.combinedText);
+      const ocrMeta = ocrExtractionToNormalizedMetadata(extraction);
+      const existingMeta = lastMetadata;
+      const merged = { ...(mergeMultipleMetadata([candidate?.metadata, ocrMeta, existingMeta]) ?? ocrMeta) };
+      if (photoTitleConflictsWithCredit(merged.title, merged.authors)) {
+        merged.title = "";
+        merged.subtitle = null;
+        merged.lowConfidenceFields = [...new Set([...(merged.lowConfidenceFields ?? []), "title"])];
       }
-      if (extraction?.fieldEvidence) {
-        setFieldEvidence(extraction.fieldEvidence);
-      }
-      if (extraction?.verificationReport) {
-        setVerificationReport(extraction.verificationReport);
-      }
-      if (extraction?.editors?.length) setEditors(extraction.editors);
-      if (extraction?.translators?.length) setTranslators(extraction.translators);
-      if (extraction?.seriesName?.value) setSeriesName(extraction.seriesName.value);
-      if (extraction?.reprintYear?.value) setReprintYear(extraction.reprintYear.value);
-
-      if (candidate.metadata.sourceUrls?.length) {
-        setSourceReferences((prev) => [...prev, ...candidate.metadata.sourceUrls!]);
-      } else if (candidate.sourceUrl) {
-        setSourceReferences((prev) => [
-          ...prev,
-          {
+      if (candidate) {
+        setDiscoveryMethod("photo_ocr_secondary_search");
+        if (candidate.metadata.sourceUrls?.length) {
+          setSourceReferences(candidate.metadata.sourceUrls);
+        } else if (candidate.sourceUrl) {
+          setSourceReferences([{
             provider: candidate.metadata.metadata_source,
             label: candidate.metadata.metadata_source,
             url: candidate.sourceUrl,
             title: candidate.metadata.title,
             retrievedAt: new Date().toISOString(),
-          },
-        ]);
+          }]);
+        }
+        setCoverUrl(candidate.metadata.cover_url ?? null);
+        setDescription(candidate.metadata.description ?? null);
+        setLanguage(candidate.metadata.language ?? null);
       }
-
-      setDiscoveryMethod("photo_ocr_secondary_search");
-      populateFromMetadata(merged, {
-        scannedBarcode: notFoundState?.rawBarcode ?? rawScannedBarcode ?? "",
-        format: notFoundState?.detectedFormat ?? detectedFormat ?? "UNKNOWN",
-        linkMapping: true,
-      });
-
-      toast({
-        title: "Merged Book Photos + Online Edition",
-        description: `Applied "${merged.title}" (${candidate.verdict.replace(/_/g, " ")}). Review fields before saving.`,
-        variant: "success",
-      });
-    },
-    [
-      detectedFormat,
-      notFoundState?.detectedFormat,
-      notFoundState?.rawBarcode,
-      populateFromMetadata,
-      rawScannedBarcode,
-      toast,
-    ]
-  );
-
-  const handleApplyOcrExtraction = React.useCallback(
-    (extraction: OcrExtractionResult) => {
-      const preserveManual = preserveEditedNextRef.current;
-      preserveEditedNextRef.current = false;
-
-      const ocrMeta = ocrExtractionToNormalizedMetadata(extraction);
-      const existingMeta = lastMetadata;
-      const merged = mergeMultipleMetadata([existingMeta, ocrMeta]) ?? ocrMeta;
-      const ocrTag: MetadataSource =
-        extraction.engine === "gemini_vision"
-          ? "gemini_vision"
-          : extraction.engine === "openai_vision"
-            ? "openai_vision"
-            : extraction.engine === "tesseract+gemini" ||
-                extraction.engine === "tesseract+openai" ||
-                extraction.engine === "tesseract+vision"
-              ? "ocr_merged"
-              : "ocr";
+      const ocrTag = ocrMeta.metadata_source;
 
       if (extraction.combinedText) setLastOcrTextHint(extraction.combinedText);
       if (extraction.fieldEvidence) setFieldEvidence(extraction.fieldEvidence);
@@ -553,11 +509,11 @@ export function ScanBookWorkspace({
         const nextEntry: ExcelBookEntry = {
           ...prev,
           accessionNumber: prev.accessionNumber || accessionNumber.trim(),
-          title: merged.title || prev.title,
-          subTitle: merged.subtitle || prev.subTitle,
-          author1: merged.authors?.[0] || prev.author1,
-          auth2: merged.authors?.[1] || prev.auth2,
-          auth3: merged.authors?.[2] || prev.auth3,
+          title: merged.title,
+          subTitle: merged.subtitle ?? "",
+          author1: merged.authors?.[0] ?? "",
+          auth2: merged.authors?.[1] ?? "",
+          auth3: merged.authors?.[2] ?? "",
           callNumber: extraction.callNumber?.value || prev.callNumber,
           page: merged.page_count ? String(merged.page_count) : prev.page,
           // Never treat printed cover MRP as purchase price; only accept Purchase Invoice price
@@ -577,9 +533,7 @@ export function ScanBookWorkspace({
           const nextRec = nextEntry as unknown as Record<string, unknown>;
           const prevRec = prev as unknown as Record<string, unknown>;
           for (const k of manuallyEditedFields) {
-            if (String(prev[k] ?? "").trim()) {
-              nextRec[k] = prevRec[k];
-            }
+            nextRec[k] = prevRec[k];
           }
         }
         return nextEntry;
@@ -608,15 +562,16 @@ export function ScanBookWorkspace({
       if (merged.isbn_10 && !isbn10) {
         setIsbn10(merged.isbn_10);
       }
-      if (merged.authors && merged.authors.length > 3) {
-        setExtraAuthors(merged.authors.slice(3));
-      }
+      setExtraAuthors(merged.authors.slice(3));
 
       setLastMetadata(merged);
-      setMetadataSource(existingMeta ? "merged" : ocrTag);
+      setMetadataSource(merged.metadata_source);
       setFieldSources(nextSources);
       setConflicts(nextConflicts);
-      setLowConfidenceFields(extraction.lowConfidenceFields ?? merged.lowConfidenceFields ?? []);
+      setLowConfidenceFields([...new Set([
+        ...(merged.lowConfidenceFields ?? []),
+        ...(extraction.conflictingFields ?? []),
+      ])]);
       setLinkBarcodeMapping(true);
       setVerificationStatus("pending_verification");
       setShowForm(true);
@@ -636,6 +591,15 @@ export function ScanBookWorkspace({
       }
     },
     [accessionNumber, entry.isbn13, fieldSources, isbn10, lastMetadata, manuallyEditedFields, notFoundState?.lookupStatus, toast]
+  );
+
+  const handleSelectOnlineCandidate = React.useCallback(
+    (candidate: SecondarySearchCandidate, extraction: OcrExtractionResult | null) => {
+      if (extraction && candidate.verdict !== "edition_mismatch") {
+        handleApplyOcrExtraction(extraction, candidate);
+      }
+    },
+    [handleApplyOcrExtraction]
   );
 
   const logScanEvent = React.useCallback(
@@ -768,7 +732,10 @@ export function ScanBookWorkspace({
           warnings: [
             "You are currently offline. Live Google Books and Open Library lookups require internet access. Enter book details manually or search offline drafts.",
           ],
+          autoOpenPhotoFallback: true,
         });
+        setScannerMode("camera");
+        setCameraScanMode("ai_book");
         setShowForm(true);
         return;
       }
@@ -883,20 +850,9 @@ export function ScanBookWorkspace({
           data = (await res.json()) as BookLookupResponse;
         }
 
+        if (abortCtrl.signal.aborted) return;
         if (!data || !res.ok || (data.error && !data.lookupStatus)) {
-          onStatsUpdate?.((s) => ({ ...s, failedLookups: s.failedLookups + 1 }));
-          toast({
-            title: "Barcode Lookup Issue",
-            description: data?.error ?? `Server returned HTTP ${res.status}`,
-            variant: "error",
-          });
-          void logScanEvent({
-            rawBarcode: localValidation.rawBarcode,
-            detectedFormat: localValidation.format,
-            scanResult: "api_error",
-            errorMessage: data?.error ?? `HTTP ${res.status}`,
-          });
-          return;
+          throw new Error(data?.error ?? `Book lookup returned HTTP ${res.status}.`);
         }
 
         if (data.stages?.length) setDiscoveryStages(data.stages);
@@ -913,6 +869,22 @@ export function ScanBookWorkspace({
             format: data.detectedFormat,
             existingCopies: data.existingCopiesCount,
           });
+          if (data.verificationReport) setVerificationReport(data.verificationReport);
+          if (data.requiresPhotoFallback) {
+            setNotFoundState({
+              rawBarcode: localValidation.rawBarcode,
+              detectedFormat: data.detectedFormat,
+              isIsbn: data.isIsbn,
+              lookupStatus: "incomplete_metadata",
+              providerStatuses: data.providerStatuses ?? [],
+              warnings: data.warnings ?? [],
+              autoOpenPhotoFallback: false,
+            });
+          }
+          if (data.requiresPhotoFallback && (!data.metadata.title?.trim() || !data.metadata.authors?.length)) {
+            setScannerMode("camera");
+            setCameraScanMode("ai_book");
+          }
 
           void logScanEvent({
             rawBarcode: localValidation.rawBarcode,
@@ -930,7 +902,8 @@ export function ScanBookWorkspace({
             isBulkMode &&
             fastVerifiedSave &&
             (data.source === "local_db" || data.source === "excel_import") &&
-            data.metadata.conflicts.length === 0
+            data.metadata.conflicts.length === 0 &&
+            !data.requiresPhotoFallback
           ) {
             toast({
               title: "Verified Local Record Loaded",
@@ -1085,13 +1058,15 @@ export function ScanBookWorkspace({
           lookupStatus: "network_error",
           providerStatuses: [],
           warnings: [
-            "Network request to book discovery API failed. Retry search, scan book photos, or enter details manually.",
+            err instanceof Error ? err.message : "Book discovery failed. Retry search or upload book photos.",
           ],
           autoOpenPhotoFallback: true,
         });
+        setScannerMode("camera");
+        setCameraScanMode("ai_book");
         setShowForm(true);
         toast({
-          title: "Lookup Network Error",
+          title: "Barcode Lookup Unavailable",
           description: "Unable to contact discovery service. Use Retry Search or Scan Book Photos below.",
           variant: "error",
         });
@@ -2164,6 +2139,7 @@ export function ScanBookWorkspace({
                   initialCaptureMode={photoCaptureHint}
                   showFallbackNotice={Boolean(notFoundState)}
                   requestedSlot={requestedPhotoSlot}
+                  scannedIsbn13={rawScannedBarcode ? validateBarcode(rawScannedBarcode).isbn13 : null}
                   reanalyzeTrigger={reanalyzePhotoPulse}
                   photos={capturedPhotos}
                   onPhotosChange={setCapturedPhotos}
@@ -2244,6 +2220,7 @@ export function ScanBookWorkspace({
       {/* Step 3: Book Not Found & Automatic Photo Fallback Panel (if applicable) */}
       {notFoundState && (
         <BookNotFoundPanel
+          scannedIsbn13={validateBarcode(notFoundState.rawBarcode).isbn13}
           accessionNumber={accessionNumber.trim()}
           rawBarcode={notFoundState.rawBarcode}
           detectedFormat={notFoundState.detectedFormat}

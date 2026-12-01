@@ -277,7 +277,7 @@ describe("Scanner & BookDetailsForm Components", () => {
     const onSelectCand = vi.fn();
     const fakeBlob = new Blob(["fake"], { type: "image/jpeg" });
     const fakeFile = new File([fakeBlob], "cover.jpg", { type: "image/jpeg" });
-    const makeSlot = (pageType: "front_cover" | "back_cover"): PhotoSlotItem => ({
+    const makeSlot = (pageType: PhotoSlotItem["pageType"]): PhotoSlotItem => ({
       id: `${pageType}-1`,
       file: fakeFile,
       pageType,
@@ -327,6 +327,19 @@ describe("Scanner & BookDetailsForm Components", () => {
     expect(screen.getByText("Back Cover Captured")).toBeInTheDocument();
     expect(screen.getByText("Auto-filling Book Details")).toBeInTheDocument();
     expect(mockFetch.mock.calls.some((c) => String(c[0]).includes("/api/books/search"))).toBe(true);
+
+    rerender(
+      <BookPhotoScanner
+        photos={[makeSlot("front_cover"), makeSlot("back_cover"), makeSlot("title_page"), makeSlot("copyright_page")]}
+        onApplyExtraction={vi.fn()}
+        onSearchWithExtracted={vi.fn()}
+        onSelectOnlineCandidate={onSelectCand}
+      />
+    );
+    await waitFor(() => expect(onSelectCand).toHaveBeenCalledTimes(2));
+    const visionRequests = mockFetch.mock.calls.filter(([url]) => String(url).includes("/api/books/analyze-images"));
+    expect(JSON.parse(String(visionRequests.at(-1)?.[1]?.body)).images.map((image: PhotoSlotItem) => image.pageType))
+      .toEqual(["front_cover", "back_cover", "title_page", "copyright_page"]);
 
     mockFetch.mockRestore();
   });

@@ -82,6 +82,7 @@ const LOOKUP_STATUS_META: Record<
 export function BookNotFoundPanel({
   accessionNumber,
   rawBarcode,
+  scannedIsbn13,
   detectedFormat,
   isIsbn,
   lookupStatus = "not_found",
@@ -104,6 +105,7 @@ export function BookNotFoundPanel({
 }: {
   accessionNumber: string;
   rawBarcode: string;
+  scannedIsbn13?: string | null;
   detectedFormat: BarcodeFormat;
   isIsbn: boolean;
   lookupStatus?: LookupStatus;
@@ -323,6 +325,7 @@ export function BookNotFoundPanel({
           initialCaptureMode={photoScannerMode}
           showFallbackNotice={true}
           requestedSlot={requestedPhotoSlot}
+          scannedIsbn13={scannedIsbn13}
           photos={photos}
           onPhotosChange={onPhotosChange}
           onApplyExtraction={onApplyOcrExtraction}
