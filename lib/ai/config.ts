@@ -11,11 +11,13 @@ export interface ServerAiConfig {
   googleSearchEngineId: string;
   isbndbApiKey: string;
   worldcatApiKey: string;
+  indcatEndpoint: string;
   enableGeminiSearch: boolean;
   enableOpenaiSearch: boolean;
   enableGoogleSearch: boolean;
   enableIsbndb: boolean;
   enableWorldcat: boolean;
+  enableIndcat: boolean;
   maxFieldResearchQueries: number;
   researchTimeoutMs: number;
 }
@@ -26,6 +28,22 @@ function parseBoolEnv(val: string | undefined, defaultVal: boolean): boolean {
 }
 
 /**
+ * Strips whitespace, accidental surrounding quotes (`"..."` / `'...'`), and literal
+ * `\r`/`\n` escapes so pasted dashboard environment secrets never trigger HTTP 400.
+ */
+export function cleanEnvKey(raw?: string): string {
+  if (!raw) return "";
+  let s = raw.replace(/\\r|\\n/g, "").trim();
+  if (
+    (s.startsWith('"') && s.endsWith('"')) ||
+    (s.startsWith("'") && s.endsWith("'"))
+  ) {
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+/**
  * Strictly server-side environment reader for external search & AI provider keys.
  * NEVER import this module from a `"use client"` file.
  */
@@ -33,20 +51,22 @@ export function getServerAiConfig(): ServerAiConfig {
   const maxQ = Number(process.env.MAX_FIELD_RESEARCH_QUERIES ?? 4);
   const timeoutMs = Number(process.env.RESEARCH_TIMEOUT_MS ?? 18000);
   return {
-    googleBooksApiKey: process.env.GOOGLE_BOOKS_API_KEY?.trim() || "",
-    geminiApiKey: process.env.GEMINI_API_KEY?.trim() || "",
-    geminiModel: process.env.GEMINI_MODEL?.trim() || "gemini-2.5-flash",
-    openaiApiKey: process.env.OPENAI_API_KEY?.trim() || "",
-    openaiModel: process.env.OPENAI_MODEL?.trim() || "gpt-4o-mini",
-    googleSearchApiKey: process.env.GOOGLE_SEARCH_API_KEY?.trim() || "",
-    googleSearchEngineId: process.env.GOOGLE_SEARCH_ENGINE_ID?.trim() || "",
-    isbndbApiKey: process.env.ISBNDB_API_KEY?.trim() || "",
-    worldcatApiKey: process.env.WORLDCAT_API_KEY?.trim() || "",
+    googleBooksApiKey: cleanEnvKey(process.env.GOOGLE_BOOKS_API_KEY),
+    geminiApiKey: cleanEnvKey(process.env.GEMINI_API_KEY),
+    geminiModel: cleanEnvKey(process.env.GEMINI_MODEL) || "gemini-2.5-flash",
+    openaiApiKey: cleanEnvKey(process.env.OPENAI_API_KEY),
+    openaiModel: cleanEnvKey(process.env.OPENAI_MODEL) || "gpt-4o-mini",
+    googleSearchApiKey: cleanEnvKey(process.env.GOOGLE_SEARCH_API_KEY),
+    googleSearchEngineId: cleanEnvKey(process.env.GOOGLE_SEARCH_ENGINE_ID),
+    isbndbApiKey: cleanEnvKey(process.env.ISBNDB_API_KEY),
+    worldcatApiKey: cleanEnvKey(process.env.WORLDCAT_API_KEY),
+    indcatEndpoint: cleanEnvKey(process.env.INFLIBNET_INDCAT_ENDPOINT),
     enableGeminiSearch: parseBoolEnv(process.env.ENABLE_GEMINI_SEARCH, true),
     enableOpenaiSearch: parseBoolEnv(process.env.ENABLE_OPENAI_SEARCH, false),
     enableGoogleSearch: parseBoolEnv(process.env.ENABLE_GOOGLE_SEARCH, true),
     enableIsbndb: parseBoolEnv(process.env.ENABLE_ISBNDB, false),
     enableWorldcat: parseBoolEnv(process.env.ENABLE_WORLDCAT, true),
+    enableIndcat: parseBoolEnv(process.env.ENABLE_INFLIBNET_INDCAT, false),
     maxFieldResearchQueries: Number.isFinite(maxQ) && maxQ > 0 ? Math.min(8, maxQ) : 4,
     researchTimeoutMs:
       Number.isFinite(timeoutMs) && timeoutMs >= 3000 ? Math.min(45000, timeoutMs) : 18000,
@@ -359,6 +379,24 @@ export async function buildProviderAvailabilityList(
       note: cfg.isbndbApiKey
         ? "ISBNdb API v2 configured"
         : "Optional paid ISBNdb API key not set",
+    },
+    {
+      provider: "inflibnet_indcat",
+      label: "INFLIBNET IndCat",
+      configured: Boolean(cfg.indcatEndpoint),
+      enabled: cfg.enableIndcat,
+      billable: false,
+      requiresAdminApproval: false,
+      state: !cfg.enableIndcat
+        ? "disabled"
+        : !cfg.indcatEndpoint
+          ? "missing_key"
+          : "ready",
+      dailyUsed: 0,
+      dailyLimit: 500,
+      note: cfg.indcatEndpoint
+        ? "Authorized IndCat institutional endpoint configured"
+        : "Optional INFLIBNET_INDCAT_ENDPOINT not set (falls back to Library of Congress/OpenLibrary)",
     },
     {
       provider: "ocr",

@@ -20,43 +20,13 @@ import {
   searchCrossref,
 } from "@/services/libraryCatalogService";
 import { mergeMultipleMetadata } from "@/lib/metadata/normalize";
+import {
+  clearMemoryIsbnCache,
+  readCachedBookMetadata,
+  writeCachedBookMetadata,
+} from "@/services/bookCacheService";
 
-interface MemoryCacheItem {
-  expiresAt: number;
-  metadata: NormalizedBookMetadata;
-}
-
-const memoryIsbnCache = new Map<string, MemoryCacheItem>();
-const MEMORY_CACHE_TTL_MS = 15 * 60 * 1000;
-
-function readMemoryCache(isbn13: string): NormalizedBookMetadata | null {
-  const hit = memoryIsbnCache.get(isbn13);
-  if (!hit) return null;
-  if (hit.expiresAt <= Date.now()) {
-    memoryIsbnCache.delete(isbn13);
-    return null;
-  }
-  return hit.metadata;
-}
-
-function writeMemoryCache(isbn13: string, metadata: NormalizedBookMetadata): void {
-  if (memoryIsbnCache.size >= 500) {
-    const oldestKey = memoryIsbnCache.keys().next().value;
-    if (oldestKey) memoryIsbnCache.delete(oldestKey);
-  }
-  memoryIsbnCache.set(isbn13, {
-    expiresAt: Date.now() + MEMORY_CACHE_TTL_MS,
-    metadata,
-  });
-}
-
-export function clearMemoryIsbnCache(isbn13?: string): void {
-  if (isbn13) {
-    memoryIsbnCache.delete(isbn13);
-  } else {
-    memoryIsbnCache.clear();
-  }
-}
+export { clearMemoryIsbnCache };
 
 function mapBookRecordToNormalized(
   book: BookRecord,
@@ -102,7 +72,13 @@ function resolveLookupStatusFromProviders(
 ): LookupStatus {
   if (providers.some((p) => p.status === "quota_exceeded")) return "api_quota_exceeded";
   if (providers.some((p) => p.status === "auth_error")) return "api_auth_error";
-  if (providers.every((p) => p.status === "network_error")) return "network_error";
+  if (providers.some((p) => p.status === "invalid_request")) return "api_invalid_request";
+  if (
+    providers.length > 0 &&
+    providers.every((p) => p.status === "network_error" || p.status === "server_error")
+  ) {
+    return "network_error";
+  }
   return fallback;
 }
 
@@ -296,47 +272,10 @@ export async function lookupBookByBarcode(
         warnings,
       };
     }
-
-    // Step 2: Cached ISBN metadata (`isbn_cache`)
-    const { data: cachedRow } = await supabase
-      .from("isbn_cache")
-      .select("normalized_metadata, source, expires_at")
-      .eq("isbn_13", isbn13)
-      .gt("expires_at", new Date().toISOString())
-      .maybeSingle();
-
-    if (cachedRow?.normalized_metadata) {
-      const cachedMeta: NormalizedBookMetadata = {
-        ...(cachedRow.normalized_metadata as NormalizedBookMetadata),
-        metadata_source: "isbn_cache",
-      };
-      const missingFields = computeMissingFields(cachedMeta);
-      return {
-        found: true,
-        lookupStatus: missingFields.length >= 3 ? "incomplete_metadata" : "found",
-        barcode: validation.rawBarcode,
-        rawBarcode: trimmedRaw,
-        detectedFormat: validation.format,
-        isIsbn: true,
-        checksumValid: true,
-        isbn13,
-        isbn10,
-        source: "isbn_cache",
-        matchedBookId: null,
-        existingCopiesCount: 0,
-        metadata: cachedMeta,
-        providerStatuses: [
-          { provider: "isbn_cache", label: "ISBN Metadata Cache", status: "found" },
-        ],
-        missingFields,
-        warnings,
-      };
-    }
   }
 
-  const memCached = readMemoryCache(isbn13);
-  if (memCached) {
-    const cachedMeta = { ...memCached, metadata_source: "isbn_cache" as const };
+  const cachedMeta = await readCachedBookMetadata(isbn13, supabase);
+  if (cachedMeta) {
     const missingFields = computeMissingFields(cachedMeta);
     return {
       found: true,
@@ -396,6 +335,8 @@ export async function lookupBookByBarcode(
       provider: "google_books",
       label: "Google Books",
       status: googleResult.status,
+      httpStatus: googleResult.httpStatus,
+      errorCategory: googleResult.errorCategory,
       message: googleResult.error,
     },
     {
@@ -463,23 +404,15 @@ export async function lookupBookByBarcode(
     hits.length > 1 ? "merged" : hits[0].metadata_source;
   const missingFields = computeMissingFields(mergedMeta);
 
-  writeMemoryCache(isbn13, mergedMeta);
-
-  if (supabase) {
-    await supabase.from("isbn_cache").upsert(
-      {
-        isbn_13: isbn13,
-        isbn_10: isbn10,
-        normalized_metadata: mergedMeta,
-        raw_google_books: googleResult.rawPayload ?? null,
-        raw_open_library: openLibResult.rawPayload ?? null,
-        source: finalSource,
-        fetched_at: new Date().toISOString(),
-        expires_at: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
-      },
-      { onConflict: "isbn_13" }
-    );
-  }
+  await writeCachedBookMetadata({
+    isbn13,
+    isbn10,
+    metadata: mergedMeta,
+    source: finalSource,
+    rawGoogleBooks: googleResult.rawPayload,
+    rawOpenLibrary: openLibResult.rawPayload,
+    supabase,
+  });
 
   return {
     found: true,

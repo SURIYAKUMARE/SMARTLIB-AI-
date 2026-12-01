@@ -263,6 +263,8 @@ export function classifyEvidenceType(
     source === "local_db" ||
     source === "library_of_congress" ||
     source === "worldcat" ||
+    source === "inflibnet_indcat" ||
+    source === "indian_isbn_agency" ||
     source === "open_library" ||
     source === "crossref" ||
     source === "internet_archive" ||

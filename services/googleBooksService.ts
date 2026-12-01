@@ -1,4 +1,5 @@
-import type { NormalizedBookMetadata } from "@/types";
+import type { NormalizedBookMetadata, ProviderErrorCategory } from "@/types";
+import { cleanEnvKey } from "@/lib/ai/config";
 import {
   extractYear,
   matchesQueriedIsbn,
@@ -13,7 +14,16 @@ export interface GoogleBooksFetchResult {
   rawPayload?: unknown;
   error?: string;
   rateLimited?: boolean;
-  status: "found" | "not_found" | "auth_error" | "quota_exceeded" | "network_error";
+  httpStatus?: number;
+  errorCategory?: ProviderErrorCategory;
+  status:
+    | "found"
+    | "not_found"
+    | "invalid_request"
+    | "auth_error"
+    | "quota_exceeded"
+    | "network_error"
+    | "server_error";
 }
 
 interface GoogleVolumeItem {
@@ -142,14 +152,142 @@ function mapGoogleVolumeToMetadata(
   };
 }
 
+interface GoogleApiErrorBody {
+  error?: {
+    code?: number;
+    message?: string;
+    status?: string;
+    errors?: Array<{ reason?: string; message?: string }>;
+    details?: Array<{ reason?: string }>;
+  };
+}
+
+function redactUrlSecrets(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    if (u.searchParams.has("key")) u.searchParams.set("key", "[REDACTED]");
+    return u.toString();
+  } catch {
+    return rawUrl.replace(/key=[^&\s]+/gi, "key=[REDACTED]");
+  }
+}
+
+async function classifyGoogleBooksHttpError(
+  response: Response,
+  requestUrl: string
+): Promise<GoogleBooksFetchResult> {
+  const httpStatus = response.status;
+  let body: GoogleApiErrorBody | null = null;
+  let rawText = "";
+  try {
+    rawText = await response.text();
+    body = JSON.parse(rawText) as GoogleApiErrorBody;
+  } catch {
+    // Non-JSON error body
+  }
+
+  const googleMsg = body?.error?.message?.trim() || "";
+  const reasonList = [
+    ...(body?.error?.errors ?? []).map((e) => e.reason ?? ""),
+    ...(body?.error?.details ?? []).map((d) => d.reason ?? ""),
+    body?.error?.status ?? "",
+  ].filter(Boolean);
+  const reasonStr = reasonList.join(", ");
+
+  // Safe server-side diagnostic log (API keys always stripped; omit routine 404 misses)
+  if (httpStatus !== 404) {
+    console.error(
+      `[SmartLib][GoogleBooks] HTTP ${httpStatus} on ${redactUrlSecrets(requestUrl)} | reasons=${reasonStr || "none"} | msg=${googleMsg || rawText.slice(0, 180)}`
+    );
+  }
+
+  const looksLikeBadKey =
+    /API_KEY_INVALID|keyInvalid|API key not valid|invalid_argument/i.test(
+      `${reasonStr} ${googleMsg}`
+    ) || (httpStatus === 400 && /api\s*key/i.test(googleMsg));
+
+  if (httpStatus === 400) {
+    return {
+      found: false,
+      metadata: null,
+      httpStatus,
+      errorCategory: looksLikeBadKey ? "auth_error" : "invalid_request",
+      status: looksLikeBadKey ? "auth_error" : "invalid_request",
+      error: looksLikeBadKey
+        ? `Google Books API key rejected (HTTP 400${googleMsg ? `: ${googleMsg}` : ""}). Check GOOGLE_BOOKS_API_KEY configuration.`
+        : `Google Books API HTTP 400 (Invalid request or configuration)${googleMsg ? `: ${googleMsg}` : "."}`,
+    };
+  }
+
+  if (httpStatus === 401) {
+    return {
+      found: false,
+      metadata: null,
+      httpStatus,
+      errorCategory: "auth_error",
+      status: "auth_error",
+      error: `Google Books API HTTP 401 (Authentication failure)${googleMsg ? `: ${googleMsg}` : "."}`,
+    };
+  }
+
+  if (httpStatus === 403) {
+    const isQuota403 = /rateLimitExceeded|dailyLimitExceeded|userRateLimitExceeded|RESOURCE_EXHAUSTED/i.test(
+      reasonStr
+    );
+    return {
+      found: false,
+      metadata: null,
+      httpStatus,
+      rateLimited: isQuota403,
+      errorCategory: "permission_or_quota",
+      status: isQuota403 ? "quota_exceeded" : "auth_error",
+      error: `Google Books API HTTP 403 (Permission or quota issue)${googleMsg ? `: ${googleMsg}` : "."}`,
+    };
+  }
+
+  if (httpStatus === 429) {
+    return {
+      found: false,
+      metadata: null,
+      httpStatus,
+      rateLimited: true,
+      errorCategory: "rate_limit",
+      status: "quota_exceeded",
+      error: `Google Books API HTTP 429 (quota/rate limit exceeded)${googleMsg ? `: ${googleMsg}` : "."}`,
+    };
+  }
+
+  if (httpStatus >= 500) {
+    return {
+      found: false,
+      metadata: null,
+      httpStatus,
+      errorCategory: "server_error",
+      status: "server_error",
+      error: `Google Books API HTTP ${httpStatus} (Provider server error)${googleMsg ? `: ${googleMsg}` : "."}`,
+    };
+  }
+
+  return {
+    found: false,
+    metadata: null,
+    httpStatus,
+    errorCategory: "network_error",
+    status: "network_error",
+    error: `Google Books API returned HTTP ${httpStatus}${googleMsg ? `: ${googleMsg}` : ""}`,
+  };
+}
+
 async function queryGoogleVolumes(
-  queryIsbn: string,
-  isbn13: string,
+  queryValue: string,
+  isbn13: string | null,
   isbn10: string | null,
-  apiKey?: string
+  apiKey?: string,
+  useIsbnPrefix = true
 ): Promise<GoogleBooksFetchResult> {
   const url = new URL("https://www.googleapis.com/books/v1/volumes");
-  url.searchParams.set("q", `isbn:${queryIsbn}`);
+  const cleanedQ = queryValue.replace(/[^0-9A-Za-zXx\-\s]/g, "").trim();
+  url.searchParams.set("q", useIsbnPrefix ? `isbn:${cleanedQ}` : cleanedQ);
   url.searchParams.set("maxResults", "5");
   if (apiKey) {
     url.searchParams.set("key", apiKey);
@@ -157,88 +295,105 @@ async function queryGoogleVolumes(
 
   try {
     const response = await fetchWithRetry(url.toString());
-    if (response.status === 429) {
-      return {
-        found: false,
-        metadata: null,
-        rateLimited: true,
-        status: "quota_exceeded",
-        error: "Google Books API quota/rate limit exceeded.",
-      };
-    }
-    if (response.status === 400 || response.status === 401 || response.status === 403) {
-      return {
-        found: false,
-        metadata: null,
-        status: "auth_error",
-        error: `Google Books API key rejected (HTTP ${response.status}). Check GOOGLE_BOOKS_API_KEY configuration.`,
-      };
-    }
     if (!response.ok) {
-      return {
-        found: false,
-        metadata: null,
-        status: "network_error",
-        error: `Google Books API returned HTTP ${response.status}`,
-      };
+      return await classifyGoogleBooksHttpError(response, url.toString());
     }
 
     const data = (await response.json()) as { items?: GoogleVolumeItem[] };
     const items = data.items ?? [];
     if (items.length === 0) {
-      return { found: false, metadata: null, status: "not_found" };
+      return { found: false, metadata: null, status: "not_found", httpStatus: 200 };
     }
 
-    // Strict ISBN verification: only accept a volume whose industryIdentifiers match queried ISBN
+    // Strict ISBN verification: accept exact queried ISBN when ISBN-13 is valid, or raw digit match
+    const matchTarget13 = isbn13 ?? cleanedQ;
     const exactMatch = items.find((item) => {
       const ids = (item.volumeInfo?.industryIdentifiers ?? []).map((x) => x.identifier);
-      return matchesQueriedIsbn(isbn13, isbn10, ids);
+      if (ids.length === 0) return false;
+      if (isbn13 && matchesQueriedIsbn(isbn13, isbn10, ids)) return true;
+      const cleanedIds = ids
+        .filter((x): x is string => Boolean(x))
+        .map((x) => x.replace(/[^0-9Xx]/g, "").toUpperCase());
+      return cleanedIds.includes(cleanedQ.replace(/[^0-9Xx]/g, "").toUpperCase());
     });
 
     if (!exactMatch) {
-      return { found: false, metadata: null, status: "not_found" };
+      return { found: false, metadata: null, status: "not_found", httpStatus: 200 };
     }
 
-    const mapped = mapGoogleVolumeToMetadata(exactMatch, isbn13, isbn10);
+    const mapped = mapGoogleVolumeToMetadata(exactMatch, matchTarget13, isbn10);
     if (mapped) {
       return {
         found: true,
         metadata: mapped,
         rawPayload: exactMatch,
         status: "found",
+        httpStatus: 200,
       };
     }
-    return { found: false, metadata: null, status: "not_found" };
+    return { found: false, metadata: null, status: "not_found", httpStatus: 200 };
   } catch (err) {
+    const msg = err instanceof Error ? err.message : "Network error calling Google Books API";
+    console.error(`[SmartLib][GoogleBooks] Network exception: ${msg}`);
     return {
       found: false,
       metadata: null,
+      errorCategory: "network_error",
       status: "network_error",
-      error: err instanceof Error ? err.message : "Network error calling Google Books API",
+      error: msg,
     };
   }
 }
 
 /**
- * Fetches verified edition metadata from Google Books API by ISBN-13 / ISBN-10.
- * Distinguishes auth errors, quota limits, network errors, and not-found results.
+ * Fetches verified edition metadata from Google Books API by ISBN-13 / ISBN-10 / raw barcode.
+ * Parses actual Google error JSON payloads, distinguishes HTTP 400/401/403/429/500 vs 0 results,
+ * never leaks API keys in logs or client errors, and avoids masking key errors behind keyless 429s.
  */
 export async function lookupGoogleBooksByIsbn(
   isbn13: string,
-  isbn10: string | null = null
+  isbn10: string | null = null,
+  options: { rawFallbackDigits?: string | null } = {}
 ): Promise<GoogleBooksFetchResult> {
-  const apiKey = process.env.GOOGLE_BOOKS_API_KEY?.trim();
-  const queries = isbn10 ? [isbn13, isbn10] : [isbn13];
+  const apiKey = cleanEnvKey(process.env.GOOGLE_BOOKS_API_KEY);
+  const queries: Array<{ q: string; usePrefix: boolean; targetIsbn13: string | null }> = [];
+  if (isbn13) {
+    queries.push({ q: isbn13, usePrefix: true, targetIsbn13: isbn13 });
+  }
+  if (isbn10) {
+    queries.push({ q: isbn10, usePrefix: true, targetIsbn13: isbn13 });
+  }
+  if (options.rawFallbackDigits) {
+    const rawClean = options.rawFallbackDigits.replace(/[^0-9Xx]/g, "");
+    if (rawClean && rawClean !== isbn13) {
+      queries.push({ q: rawClean, usePrefix: true, targetIsbn13: null });
+      queries.push({ q: rawClean, usePrefix: false, targetIsbn13: null });
+    }
+  }
+
   let lastWarning: GoogleBooksFetchResult | null = null;
 
-  for (const queryIsbn of queries) {
-    const res = await queryGoogleVolumes(queryIsbn, isbn13, isbn10, apiKey);
+  for (const item of queries) {
+    const res = await queryGoogleVolumes(
+      item.q,
+      item.targetIsbn13,
+      isbn10,
+      apiKey || undefined,
+      item.usePrefix
+    );
     if (res.found) return res;
 
-    // If configured key failed auth (e.g. HTTP 400/403), surface warning AND retry keyless once
-    if (res.status === "auth_error" && apiKey) {
+    // If configured key failed auth/config (e.g. HTTP 400/401/403), retry keyless once;
+    // if keyless fails (including 429 keyless quota=0), preserve the original key error clearly!
+    if ((res.status === "auth_error" || res.status === "invalid_request") && apiKey) {
       lastWarning = res;
-      const keyless = await queryGoogleVolumes(queryIsbn, isbn13, isbn10, undefined);
+      const keyless = await queryGoogleVolumes(
+        item.q,
+        item.targetIsbn13,
+        isbn10,
+        undefined,
+        item.usePrefix
+      );
       if (keyless.found) {
         return {
           ...keyless,
@@ -247,19 +402,25 @@ export async function lookupGoogleBooksByIsbn(
       }
       if (keyless.status === "quota_exceeded") {
         return {
-          ...keyless,
-          error: `${res.error ?? ""} Keyless fallback also rate-limited.`.trim(),
+          ...res,
+          error: `${res.error ?? ""} Keyless fallback also rate-limited (HTTP 429).`.trim(),
         };
       }
       continue;
     }
 
-    if (res.status === "quota_exceeded" || res.status === "network_error" || res.status === "auth_error") {
+    if (
+      res.status === "quota_exceeded" ||
+      res.status === "network_error" ||
+      res.status === "server_error" ||
+      res.status === "auth_error" ||
+      res.status === "invalid_request"
+    ) {
       return res;
     }
   }
 
-  return lastWarning ?? { found: false, metadata: null, status: "not_found" };
+  return lastWarning ?? { found: false, metadata: null, status: "not_found", httpStatus: 200 };
 }
 
 /**
@@ -287,7 +448,7 @@ export async function searchGoogleBooks(
   url.searchParams.set("q", prefix);
   url.searchParams.set("maxResults", "10");
 
-  const apiKey = process.env.GOOGLE_BOOKS_API_KEY?.trim();
+  const apiKey = cleanEnvKey(process.env.GOOGLE_BOOKS_API_KEY);
   if (apiKey) {
     url.searchParams.set("key", apiKey);
   }
@@ -295,16 +456,15 @@ export async function searchGoogleBooks(
   try {
     let response = await fetchWithRetry(url.toString());
     if ((response.status === 400 || response.status === 401 || response.status === 403) && apiKey) {
+      await classifyGoogleBooksHttpError(response.clone(), url.toString());
       url.searchParams.delete("key");
       response = await fetchWithRetry(url.toString());
     }
     if (!response.ok) {
+      const parsed = await classifyGoogleBooksHttpError(response, url.toString());
       return {
         results: [],
-        error:
-          response.status === 429
-            ? "Google Books API rate limit reached."
-            : `Google Books search returned HTTP ${response.status}`,
+        error: parsed.error,
       };
     }
 

@@ -21,13 +21,12 @@ import {
 import { lookupBookByBarcode, searchBooksByText } from "@/services/bookLookupService";
 import { lookupGoogleBooksByIsbn, searchGoogleBooks } from "@/services/googleBooksService";
 import { lookupOpenLibraryByIsbn, searchOpenLibrary } from "@/services/openLibraryService";
-import { lookupInternetArchiveByIsbn } from "@/services/internetArchiveService";
+import { searchAdditionalCatalogues } from "@/services/catalogueProviderService";
 import {
-  lookupCrossrefByIsbn,
-  lookupLibraryOfCongressByIsbn,
-} from "@/services/libraryCatalogService";
-import { lookupWorldCatByIsbn } from "@/services/worldCatService";
-import { lookupIsbndbByIsbn } from "@/services/isbndbService";
+  cancelDurableDiscoveryJob,
+  loadDiscoveryJob,
+  persistDiscoveryJob,
+} from "@/services/discoveryQueueService";
 import { researchMissingBookFields } from "@/services/fieldResearchService";
 import { searchBooksWithGoogleSearch } from "@/services/googleSearchService";
 import { researchBookWithGemini } from "@/services/geminiResearchService";
@@ -60,6 +59,12 @@ function defaultStages(): DiscoveryStageStatus[] {
     { key: "google_books", label: "Google Books", activeLabel: "Searching", state: "waiting" },
     { key: "open_library", label: "Open Library", activeLabel: "Searching", state: "waiting" },
     { key: "google_search", label: "Google Search", activeLabel: "Searching", state: "waiting" },
+    {
+      key: "additional_databases",
+      label: "Additional Databases",
+      activeLabel: "Searching",
+      state: "waiting",
+    },
     { key: "gemini_research", label: "Gemini AI", activeLabel: "Researching", state: "waiting" },
     { key: "openai_research", label: "OpenAI", activeLabel: "Researching", state: "waiting" },
     {
@@ -120,13 +125,25 @@ export function getDiscoverySession(discoveryId: string): DiscoverySessionSnapsh
   return discoverySessions.get(discoveryId)?.snapshot ?? null;
 }
 
-export function cancelDiscoverySession(discoveryId: string): boolean {
+export async function getDurableDiscoverySession(
+  discoveryId: string,
+  supabase?: SupabaseClient | null
+): Promise<DiscoverySessionSnapshot | null> {
+  return discoverySessions.get(discoveryId)?.snapshot ?? (await loadDiscoveryJob(discoveryId, supabase));
+}
+
+export async function cancelDiscoverySession(
+  discoveryId: string,
+  supabase?: SupabaseClient | null
+): Promise<boolean> {
   const rec = discoverySessions.get(discoveryId);
-  if (!rec) return false;
-  rec.abortController.abort();
-  rec.snapshot.status = "cancelled";
-  rec.snapshot.updatedAt = new Date().toISOString();
-  return true;
+  if (rec) {
+    rec.abortController.abort();
+    rec.snapshot.status = "cancelled";
+    rec.snapshot.updatedAt = new Date().toISOString();
+  }
+  await cancelDurableDiscoveryJob(discoveryId, supabase);
+  return Boolean(rec || supabase);
 }
 
 function setStageState(
@@ -177,6 +194,7 @@ export type DiscoveryProgressCallback = (snapshot: DiscoverySessionSnapshot) => 
  */
 export async function discoverBookPipeline(options: {
   rawBarcode: string;
+  accessionNumber?: string | null;
   hintedFormat?: string | null;
   supabase?: SupabaseClient | null;
   actorId?: string | null;
@@ -220,6 +238,33 @@ export async function discoverBookPipeline(options: {
   const providerStatuses: ProviderStatus[] = [];
   const candidates: ProvenanceCandidate[] = [];
 
+  const finalizeAndPersist = async (
+    status: DiscoverySessionSnapshot["status"],
+    result: BookLookupResponse,
+    errorMessage?: string
+  ) => {
+    tracker.snapshot.status = status;
+    tracker.snapshot.result = result;
+    tracker.snapshot.updatedAt = new Date().toISOString();
+    await persistDiscoveryJob({
+      snapshot: tracker.snapshot,
+      accessionNumber: options.accessionNumber,
+      operatingMode: policy.mode,
+      actorId: options.actorId,
+      errorMessage,
+      supabase: options.supabase,
+    });
+    return result;
+  };
+
+  void persistDiscoveryJob({
+    snapshot: tracker.snapshot,
+    accessionNumber: options.accessionNumber,
+    operatingMode: policy.mode,
+    actorId: options.actorId,
+    supabase: options.supabase,
+  });
+
   // =========================================================================
   // LEVEL 1: Local Database (`barcode_mappings`, `books`, `isbn_cache`)
   // =========================================================================
@@ -254,6 +299,7 @@ export async function discoverBookPipeline(options: {
         "google_books",
         "open_library",
         "google_search",
+        "additional_databases",
         "gemini_research",
         "openai_research",
         "field_research",
@@ -277,43 +323,33 @@ export async function discoverBookPipeline(options: {
         sourceReferences: agg.sourceReferences,
         operatingMode: policy.mode,
       };
-      tracker.snapshot.status = "completed";
-      tracker.snapshot.result = response;
-      return response;
+      return await finalizeAndPersist("completed", response);
     }
   } else {
     emit("local_db", "not_found", "No local catalogue record for scanned barcode");
   }
 
-  // Handle Invalid Checksum or Unmapped Non-ISBN safely -> immediate Photo Capture Fallback
-  if (
-    level1.lookupStatus === "invalid_checksum" ||
-    level1.lookupStatus === "non_isbn_unmapped"
-  ) {
+  // Handle genuinely non-ISBN shelf barcodes cleanly -> Photo Capture Fallback
+  if (level1.lookupStatus === "non_isbn_unmapped") {
     for (const skipKey of [
       "google_books",
       "open_library",
       "google_search",
+      "additional_databases",
       "gemini_research",
       "openai_research",
     ] as DiscoveryStageKey[]) {
-      emit(
-        skipKey,
-        "skipped",
-        level1.lookupStatus === "invalid_checksum"
-          ? "Invalid ISBN checksum (original barcode preserved)"
-          : "Non-ISBN barcode; use photo capture or title search"
-      );
+      emit(skipKey, "skipped", "Non-ISBN barcode; use photo capture or title search");
     }
     emit(
       "book_photo_scanner",
       "searching",
-      "Book details could not be identified using the barcode. Please capture the front and back covers."
+      "We could not identify this book using its barcode. Capture the book covers to continue AI research."
     );
     emit("ready", "not_found", "Awaiting photo capture or manual review");
 
     const fallbackMsg =
-      "Book details could not be identified using the barcode. Please capture the front and back covers.";
+      "We could not identify this book using its barcode. Capture the book covers to continue AI research.";
     const resp: BookLookupResponse = {
       ...level1,
       warnings: Array.from(new Set([...(level1.warnings ?? []), fallbackMsg])),
@@ -324,28 +360,52 @@ export async function discoverBookPipeline(options: {
       sourceReferences: [],
       operatingMode: policy.mode,
     };
-    tracker.snapshot.status = "needs_photos";
-    tracker.snapshot.result = resp;
-    return resp;
+    return await finalizeAndPersist("needs_photos", resp);
   }
 
-  const isbn13 = level1.isbn13!;
+  const isInvalidChecksum = level1.lookupStatus === "invalid_checksum";
+  if (isInvalidChecksum) {
+    warnings.push(
+      level1.warnings?.[0] ??
+        `Invalid ISBN checksum on scanned barcode "${options.rawBarcode.trim()}". Original barcode preserved — continuing search using original digits.`
+    );
+  }
+
+  const rawCleanedDigits = options.rawBarcode.replace(/[^0-9Xx]/g, "");
+  const isbn13 = level1.isbn13 ?? rawCleanedDigits;
   const isbn10 = level1.isbn10;
 
   // =========================================================================
-  // LEVEL 2: Google Books & Open Library (+ free IA/LoC/Crossref enrichment)
+  // LEVEL 2: Google Books & Open Library (+ Additional Library Catalogues)
   // =========================================================================
   if (!sig.aborted) {
     emit("google_books", "searching", `Querying Google Books (${isbn13})...`);
     emit("open_library", "searching", `Querying Open Library (${isbn13})...`);
+    emit(
+      "additional_databases",
+      "searching",
+      "Querying Library of Congress, Crossref, Internet Archive, WorldCat & IndCat..."
+    );
 
-    const [gbRes, olRes, iaRes, locRes, crRes, wcRes] = await Promise.all([
-      lookupGoogleBooksByIsbn(isbn13, isbn10),
+    const isbndbBudget = await canUseProviderWithinBudget({
+      provider: "isbndb",
+      billable: true,
+      policy,
+      supabase: options.supabase,
+    });
+    const allowIsbndb = Boolean(isbndbBudget.allowed && cfg.enableIsbndb && cfg.isbndbApiKey);
+
+    const [gbRes, olRes, addCatRes] = await Promise.all([
+      lookupGoogleBooksByIsbn(isbn13, isbn10, {
+        rawFallbackDigits: isInvalidChecksum ? rawCleanedDigits : null,
+      }),
       lookupOpenLibraryByIsbn(isbn13, isbn10),
-      lookupInternetArchiveByIsbn(isbn13, isbn10),
-      lookupLibraryOfCongressByIsbn(isbn13, isbn10),
-      lookupCrossrefByIsbn(isbn13, isbn10),
-      lookupWorldCatByIsbn(isbn13, isbn10, sig),
+      searchAdditionalCatalogues({
+        isbn13,
+        isbn10,
+        includeIsbndb: allowIsbndb,
+        signal: sig,
+      }),
     ]);
 
     void logProviderUsage({
@@ -388,8 +448,10 @@ export async function discoverBookPipeline(options: {
       }
     } else if (
       gbRes.status === "auth_error" ||
+      gbRes.status === "invalid_request" ||
       gbRes.status === "quota_exceeded" ||
-      gbRes.status === "network_error"
+      gbRes.status === "network_error" ||
+      gbRes.status === "server_error"
     ) {
       emit("google_books", "api_error", gbRes.error);
       if (gbRes.error) warnings.push(gbRes.error);
@@ -401,6 +463,8 @@ export async function discoverBookPipeline(options: {
       provider: "google_books",
       label: "Google Books",
       status: gbRes.status,
+      httpStatus: gbRes.httpStatus,
+      errorCategory: gbRes.errorCategory,
       message: gbRes.error,
     });
 
@@ -436,70 +500,19 @@ export async function discoverBookPipeline(options: {
       message: olRes.error,
     });
 
-    if (locRes.found && locRes.metadata && verifyBarcodeCandidate(locRes.metadata, isbn13, isbn10).accepted) {
-      candidates.push({
-        metadata: locRes.metadata,
-        sourceUrl: `https://www.loc.gov/books/?q=${isbn13}`,
-        evidence: "Library of Congress catalogue record",
-        isVerifiedSource: true,
-      });
+    for (const c of addCatRes.candidates) {
+      candidates.push(c);
     }
-    if (crRes.found && crRes.metadata && verifyBarcodeCandidate(crRes.metadata, isbn13, isbn10).accepted) {
-      candidates.push({
-        metadata: crRes.metadata,
-        sourceUrl: `https://api.crossref.org/works?filter=isbn:${isbn13}`,
-        evidence: "Crossref publisher metadata",
-      });
+    for (const st of addCatRes.providerStatuses) {
+      providerStatuses.push(st);
     }
-    if (iaRes.found && iaRes.metadata && verifyBarcodeCandidate(iaRes.metadata, isbn13, isbn10).accepted) {
-      candidates.push({
-        metadata: iaRes.metadata,
-        sourceUrl: `https://archive.org/search?query=isbn:${isbn13}`,
-        evidence: "Internet Archive catalogue metadata",
-      });
-    }
-    if (
-      (wcRes.status === "found" || wcRes.status === "partial_match") &&
-      wcRes.metadata &&
-      verifyBarcodeCandidate(wcRes.metadata, isbn13, isbn10).accepted
-    ) {
-      candidates.push({
-        metadata: wcRes.metadata,
-        sourceUrl: wcRes.sourceReferences[0]?.url,
-        evidence: "OCLC WorldCat bibliographic record",
-        isVerifiedSource: true,
-      });
-    }
-    const isbndbBudget = await canUseProviderWithinBudget({
-      provider: "isbndb",
-      billable: true,
-      policy,
-      supabase: options.supabase,
-    });
-    if (isbndbBudget.allowed && cfg.enableIsbndb && cfg.isbndbApiKey && !sig.aborted) {
-      const dbRes = await lookupIsbndbByIsbn(isbn13, isbn10, sig);
-      if (
-        (dbRes.status === "found" || dbRes.status === "partial_match") &&
-        dbRes.metadata &&
-        verifyBarcodeCandidate(dbRes.metadata, isbn13, isbn10).accepted
-      ) {
-        candidates.push({
-          metadata: dbRes.metadata,
-          sourceUrl: dbRes.sourceReferences[0]?.url,
-          evidence: "ISBNdb bibliographic record",
-        });
-      }
-      void logProviderUsage({
-        provider: "isbndb",
-        mode: policy.mode,
-        operation: "isbn_lookup",
-        querySummary: isbn13,
-        status: dbRes.status,
-        billable: true,
-        actorId: options.actorId,
-        supabase: options.supabase,
-      });
-    }
+    emit(
+      "additional_databases",
+      addCatRes.foundAny ? "found" : "not_found",
+      addCatRes.foundAny
+        ? `Matched ${addCatRes.candidates.map((c) => c.metadata.metadata_source).join(", ")}`
+        : "No exact match across LoC, Crossref, Internet Archive, WorldCat, IndCat"
+    );
   }
 
   let currentAgg = aggregateDiscoveryMetadata(candidates);
@@ -805,18 +818,17 @@ export async function discoverBookPipeline(options: {
   const finalMissing = computeMissingFields(finalMeta);
 
   if (sig.aborted) {
-    tracker.snapshot.status = "cancelled";
     emit("metadata_verification", "skipped", "Search stopped by librarian");
     emit("ready", "skipped", "Cancelled");
-    return {
+    return await finalizeAndPersist("cancelled", {
       found: false,
-      lookupStatus: "not_found",
+      lookupStatus: isInvalidChecksum ? "invalid_checksum" : "not_found",
       barcode: options.rawBarcode,
       rawBarcode: options.rawBarcode.trim(),
       detectedFormat: level1.detectedFormat,
-      isIsbn: true,
-      checksumValid: true,
-      isbn13,
+      isIsbn: level1.isIsbn,
+      checksumValid: !isInvalidChecksum,
+      isbn13: isInvalidChecksum ? null : isbn13,
       isbn10,
       source: "none",
       matchedBookId: null,
@@ -831,41 +843,41 @@ export async function discoverBookPipeline(options: {
       operatingMode: policy.mode,
       missingFields: finalMissing,
       warnings: [...warnings, "Discovery stopped before all providers finished."],
-    };
+    });
   }
 
   if (!finalMeta || !finalMeta.title?.trim()) {
-    emit(
-      "book_photo_scanner",
-      "searching",
-      "Book details could not be identified using the barcode. Please capture the front and back covers."
-    );
+    const fallbackMsg =
+      "We could not identify this book using its barcode. Capture the book covers to continue AI research.";
+    emit("book_photo_scanner", "searching", fallbackMsg);
     emit("metadata_verification", "not_found", "No verifiable online records found");
     emit("ready", "not_found", "Capture front & back cover photos or enter manually");
 
-    let failureStatus: LookupStatus = "not_found";
-    if (providerStatuses.some((p) => p.status === "quota_exceeded")) {
-      failureStatus = "api_quota_exceeded";
-    } else if (providerStatuses.some((p) => p.status === "auth_error")) {
-      failureStatus = "api_auth_error";
-    } else if (
-      providerStatuses.length > 0 &&
-      providerStatuses.every((p) => p.status === "network_error")
-    ) {
-      failureStatus = "network_error";
+    let failureStatus: LookupStatus = isInvalidChecksum ? "invalid_checksum" : "not_found";
+    if (!isInvalidChecksum) {
+      if (providerStatuses.some((p) => p.status === "quota_exceeded")) {
+        failureStatus = "api_quota_exceeded";
+      } else if (providerStatuses.some((p) => p.status === "auth_error")) {
+        failureStatus = "api_auth_error";
+      } else if (providerStatuses.some((p) => p.status === "invalid_request")) {
+        failureStatus = "api_invalid_request";
+      } else if (
+        providerStatuses.length > 0 &&
+        providerStatuses.every((p) => p.status === "network_error" || p.status === "server_error")
+      ) {
+        failureStatus = "network_error";
+      }
     }
 
-    const fallbackMsg =
-      "Book details could not be identified using the barcode. Please capture the front and back covers.";
     const res: BookLookupResponse = {
       found: false,
       lookupStatus: failureStatus,
       barcode: options.rawBarcode,
       rawBarcode: options.rawBarcode.trim(),
       detectedFormat: level1.detectedFormat,
-      isIsbn: true,
-      checksumValid: true,
-      isbn13,
+      isIsbn: level1.isIsbn,
+      checksumValid: !isInvalidChecksum,
+      isbn13: isInvalidChecksum ? null : isbn13,
       isbn10,
       source: "none",
       matchedBookId: null,
@@ -881,9 +893,7 @@ export async function discoverBookPipeline(options: {
       missingFields: finalMissing,
       warnings: Array.from(new Set([...warnings, fallbackMsg])),
     };
-    tracker.snapshot.status = "needs_photos";
-    tracker.snapshot.result = res;
-    return res;
+    return await finalizeAndPersist("needs_photos", res);
   }
 
   const finalSource: MetadataSource =
@@ -914,9 +924,9 @@ export async function discoverBookPipeline(options: {
     barcode: options.rawBarcode,
     rawBarcode: options.rawBarcode.trim(),
     detectedFormat: level1.detectedFormat,
-    isIsbn: true,
-    checksumValid: true,
-    isbn13,
+    isIsbn: level1.isIsbn,
+    checksumValid: !isInvalidChecksum,
+    isbn13: isInvalidChecksum ? finalMeta.isbn_13 : isbn13,
     isbn10,
     source: finalSource,
     matchedBookId: level1.matchedBookId ?? null,
@@ -934,9 +944,7 @@ export async function discoverBookPipeline(options: {
     warnings,
   };
 
-  tracker.snapshot.status = "completed";
-  tracker.snapshot.result = finalRes;
-  return finalRes;
+  return await finalizeAndPersist("completed", finalRes);
 }
 
 /**

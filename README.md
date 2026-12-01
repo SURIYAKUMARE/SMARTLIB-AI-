@@ -27,7 +27,7 @@ Production full-stack library accessioning, dual barcode scanning, automated ISB
 
 - `app/` — Next.js App Router pages (`/dashboard`, `/scan`, `/books`, `/books/[id]`, `/bulk-entry`, `/import`, `/export`, `/history`, `/scanner-test`, `/reports`, `/settings`, `/users`) and REST API routes (`app/api/`). Direct workstation access opens straight to `/dashboard` without a login gate.
 - `components/` — Reusable UI primitives (`ui/`), layout (`AppShell.tsx`, `AuthenticatedPageShell.tsx`), scanners (`AccessionNumberInput.tsx`, `ScannerModeSelector.tsx`, `CameraScanner.tsx`, `HardwareScanner.tsx`, `ManualScanner.tsx`, `DiscoveryProgressPanel.tsx`, `BookPhotoScanner.tsx`, `ScannerTest.tsx`), and book/Excel workflows (`BookDetailsForm.tsx`, `BookPreviewCard.tsx`, `DataCompletionDashboard.tsx`, `BulkEntryPanel.tsx`, `ExcelImport.tsx`, `ExcelExport.tsx`).
-- `services/` — `bookDiscoveryEngine.ts`, `fieldResearchService.ts`, `missingFieldAssistant.ts`, `worldCatService.ts`, `isbndbService.ts`, `providers/providerAdapter.ts`, `isbnValidator.ts`, `searchQueryGenerator.ts`, `googleBooksService.ts`, `openLibraryService.ts`, `googleSearchService.ts`, `geminiResearchService.ts`, `openAIResearchService.ts`, `bookVisionService.ts`, `ocrService.ts`, `metadataMergeService.ts`, `metadataVerifier.ts`, `bookLookupService.ts`, `excelImportService.ts`, `excelExportService.ts`, `offlineSyncService.ts`.
+- `services/` — `bookDiscoveryEngine.ts`, `fieldResearchService.ts`, `missingFieldAssistant.ts`, `catalogueProviderService.ts`, `bookCacheService.ts`, `discoveryQueueService.ts`, `worldCatService.ts`, `isbndbService.ts`, `providers/providerAdapter.ts`, `isbnValidator.ts`, `searchQueryGenerator.ts`, `googleBooksService.ts`, `openLibraryService.ts`, `googleSearchService.ts`, `geminiResearchService.ts`, `openAIResearchService.ts`, `bookVisionService.ts`, `ocrService.ts`, `metadataMergeService.ts`, `metadataVerifier.ts`, `bookLookupService.ts`, `excelImportService.ts`, `excelExportService.ts`, `offlineSyncService.ts`.
 - `lib/` — Supabase SSR clients (`lib/supabase/`), auth & role helpers (`lib/auth/`), accession utilities (`lib/barcode/`), Excel constants/mappers (`lib/excel/`), validation (`lib/validation/`), and rate limiting.
 - `templates/book template.xlsx` — Preserved original 24-column Excel template (`Sheet1`, `Sheet2`, `Sheet3`, blank Row 1, headers on Row 2).
 - `supabase/migrations/001_initial_schema.sql` — Complete PostgreSQL schema, indexes, triggers, transactional save RPC, Row Level Security policies, and initial department/location defaults.
@@ -52,6 +52,7 @@ npm install
    - `supabase/migrations/003_advanced_identification.sql`
    - `supabase/migrations/004_discovery_engine.sql` (adds Google Search / Gemini / OpenAI sources, per-field provenance, Free vs Advanced AI Mode governance, and usage logs)
    - `supabase/migrations/005_maximum_retrieval_engine.sql` (adds WorldCat / ISBNdb / Publisher / University Library sources and `not_applicable_fields` columns)
+   - `supabase/migrations/006_discovery_jobs_and_catalogue.sql` (adds durable `discovery_jobs` persistence and INFLIBNET IndCat / Indian ISBN sources)
 3. Copy `.env.example` to `.env.local` and fill in your credentials:
 
 ```env
@@ -71,6 +72,8 @@ ISBNDB_API_KEY=
 ENABLE_ISBNDB=false
 WORLDCAT_API_KEY=
 ENABLE_WORLDCAT=true
+INFLIBNET_INDCAT_ENDPOINT=
+ENABLE_INFLIBNET_INDCAT=false
 MAX_FIELD_RESEARCH_QUERIES=4
 RESEARCH_TIMEOUT_MS=18000
 NEXT_PUBLIC_APP_URL=http://localhost:3000

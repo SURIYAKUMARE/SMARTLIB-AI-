@@ -133,6 +133,8 @@ const COMPACT_SOURCE_NAMES: Record<string, string> = {
   crossref: "Crossref",
   worldcat: "WorldCat",
   isbndb: "ISBNdb",
+  inflibnet_indcat: "IndCat",
+  indian_isbn_agency: "ISBN India",
   publisher_site: "Publisher",
   university_library: "University",
   google_search: "Google Web",

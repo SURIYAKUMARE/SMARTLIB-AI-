@@ -27,6 +27,10 @@ import {
 } from "@/services/missingFieldAssistant";
 import { parseOcrBookPages } from "@/services/bookOcrParser";
 import { createEmptyExcelBookEntry } from "@/lib/excel/constants";
+import { lookupGoogleBooksByIsbn } from "@/services/googleBooksService";
+import { lookupIndCatByIsbn } from "@/services/catalogueProviderService";
+import { loadPersistedBulkQueue, savePersistedBulkQueue } from "@/services/discoveryQueueService";
+import { cleanEnvKey } from "@/lib/ai/config";
 import type { SupabaseClient } from "@supabase/supabase-js";
 
 function createEngineMockSupabase(options: {
@@ -107,6 +111,9 @@ describe("Intelligent Multi-Source Book Discovery Engine", () => {
     process.env.ENABLE_OPENAI_SEARCH = "false";
     process.env.ENABLE_ISBNDB = "false";
     process.env.ENABLE_WORLDCAT = "true";
+    process.env.ENABLE_INFLIBNET_INDCAT = "false";
+    delete process.env.INFLIBNET_INDCAT_ENDPOINT;
+    delete process.env.GOOGLE_BOOKS_API_KEY;
   });
 
   afterEach(() => {
@@ -115,11 +122,18 @@ describe("Intelligent Multi-Source Book Discovery Engine", () => {
     process.env = { ...envBackup };
   });
 
-  it("validates checksums for example barcodes 9788196188290, 9788196429225, 9788197340659 without assuming availability", () => {
-    for (const code of ["9788196188290", "9788196429225", "9788197340659"]) {
+  it("validates checksums for example barcodes 9788196187279, 9788196188290, 9788196429225, 9788197340659 without assuming availability", () => {
+    const expectedPairs: Array<[string, string]> = [
+      ["9788196187279", "8196187270"],
+      ["9788196188290", "8196188293"],
+      ["9788196429225", "8196429223"],
+      ["9788197340659", "819734065X"],
+    ];
+    for (const [code, isbn10] of expectedPairs) {
       const inspected = inspectScannedBarcode(code);
       expect(inspected.checksumValid).toBe(true);
       expect(inspected.isbn13).toBe(code);
+      expect(inspected.isbn10).toBe(isbn10);
       expect(inspected.rawBarcode).toBe(code);
     }
 
@@ -275,7 +289,7 @@ describe("Intelligent Multi-Source Book Discovery Engine", () => {
     expect(freeRes.found).toBe(false);
     expect(freeRes.requiresPhotoFallback).toBe(true);
     expect(freeRes.warnings.join(" ")).toContain(
-      "Book details could not be identified using the barcode. Please capture the front and back covers."
+      "We could not identify this book using its barcode. Capture the book covers to continue AI research."
     );
     expect(freeRes.stages?.find((s) => s.key === "openai_research")?.state).toBe("skipped");
     expect(fetchMock.mock.calls.some((c) => String(c[0]).includes("openai.com"))).toBe(false);
@@ -497,7 +511,7 @@ describe("Intelligent Multi-Source Book Discovery Engine", () => {
 
     expect(
       screen.getByText(
-        "Book details could not be identified using the barcode. Please capture the front and back covers."
+        "We could not identify this book using its barcode. Capture the book covers to continue AI research."
       )
     ).toBeInTheDocument();
     expect(screen.getByText("Front Cover")).toBeInTheDocument();
@@ -772,13 +786,23 @@ describe("Intelligent Multi-Source Book Discovery Engine", () => {
         notApplicableFields={["subTitle", "auth2", "auth3", "volume"]}
         onFindMissingDetails={vi.fn()}
         onDeepResearch={vi.fn()}
+        onRetryFailedSources={vi.fn()}
+        onVerifyAndSave={vi.fn()}
+        onSaveAndNext={vi.fn()}
         onRequestPhotoCapture={vi.fn()}
       />
     );
 
     expect(screen.getByText("Data Completion Dashboard (24 Excel Fields)")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Find Missing Details/i })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Deep Research/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Deep AI Research/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Retry Failed Sources/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Scan Book Photos/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Scan Copyright Page/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Scan Purchase Invoice/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /View Information Sources/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Verify and Save/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Save and Scan Next/i })).toBeInTheDocument();
     expect(screen.getByText(/Intelligent Missing Field Assistant/i)).toBeInTheDocument();
   });
 
@@ -809,5 +833,143 @@ describe("Intelligent Multi-Source Book Discovery Engine", () => {
     expect(parsed.pageCount?.value).toBe("412");
     expect(parsed.subjectName?.value).toBe("Tamil Literature");
     expect(parsed.keywords).toContain("History of Tamil");
+  });
+
+  it("distinguishes Google Books HTTP 400/401/403/429/500 vs zero items, sanitizes quoted keys, and never leaks keys", async () => {
+    expect(cleanEnvKey('  "AIzaTestKey123"\\r\\n ')).toBe("AIzaTestKey123");
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    process.env.GOOGLE_BOOKS_API_KEY = '"SECRET_BAD_KEY"';
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      new Response(
+        JSON.stringify({
+          error: {
+            code: 400,
+            message: "API key not valid. Please pass a valid API key.",
+            details: [{ reason: "API_KEY_INVALID" }],
+          },
+        }),
+        { status: 400 }
+      )
+    );
+    const res400 = await lookupGoogleBooksByIsbn("9788196187279", "8196187270");
+    expect(res400.status).toBe("auth_error");
+    expect(res400.httpStatus).toBe(400);
+    expect(res400.error).toContain("HTTP 400");
+    expect(res400.error).not.toContain("SECRET_BAD_KEY");
+    expect(errSpy.mock.calls.flat().join(" ")).not.toContain("SECRET_BAD_KEY");
+
+    vi.restoreAllMocks();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    process.env.GOOGLE_BOOKS_API_KEY = "SECRET_401_KEY";
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      new Response(JSON.stringify({ error: { code: 401, message: "Invalid credentials" } }), {
+        status: 401,
+      })
+    );
+    const res401 = await lookupGoogleBooksByIsbn("9788196187279");
+    expect(res401.httpStatus).toBe(401);
+    expect(res401.errorCategory).toBe("auth_error");
+
+    vi.restoreAllMocks();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    process.env.GOOGLE_BOOKS_API_KEY = "SECRET_403_KEY";
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      new Response(
+        JSON.stringify({
+          error: { code: 403, message: "Permission denied", details: [{ reason: "ACCESS_DENIED" }] },
+        }),
+        { status: 403 }
+      )
+    );
+    const res403 = await lookupGoogleBooksByIsbn("9788196187279");
+    expect(res403.httpStatus).toBe(403);
+    expect(res403.errorCategory).toBe("permission_or_quota");
+
+    vi.restoreAllMocks();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    delete process.env.GOOGLE_BOOKS_API_KEY;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      new Response(JSON.stringify({ error: { code: 429, message: "Quota exceeded" } }), { status: 429 })
+    );
+    const res429 = await lookupGoogleBooksByIsbn("9788196187279");
+    expect(res429.status).toBe("quota_exceeded");
+    expect(res429.errorCategory).toBe("rate_limit");
+
+    vi.restoreAllMocks();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      new Response(JSON.stringify({ error: { code: 500, message: "Backend error" } }), { status: 500 })
+    );
+    const res500 = await lookupGoogleBooksByIsbn("9788196187279");
+    expect(res500.status).toBe("server_error");
+    expect(res500.errorCategory).toBe("server_error");
+
+    vi.restoreAllMocks();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      new Response(JSON.stringify({ totalItems: 0 }), { status: 200 })
+    );
+    const res200Empty = await lookupGoogleBooksByIsbn("9788196187279");
+    expect(res200Empty.status).toBe("not_found");
+    expect(res200Empty.httpStatus).toBe(200);
+  });
+
+  it("warns and continues searching original digits when scanned ISBN checksum is invalid, and supports IndCat & persistent bulk queue", async () => {
+    const { client } = createEngineMockSupabase({ aiMode: "free", advancedApproved: false });
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      new Response(JSON.stringify({ totalItems: 0 }), { status: 200 })
+    );
+
+    const invalidRes = await discoverBookPipeline({
+      rawBarcode: "9780134685990",
+      accessionNumber: "16543",
+      supabase: client,
+    });
+
+    expect(invalidRes.checksumValid).toBe(false);
+    expect(invalidRes.rawBarcode).toBe("9780134685990");
+    expect(invalidRes.lookupStatus).toBe("invalid_checksum");
+    expect(invalidRes.requiresPhotoFallback).toBe(true);
+    expect(fetchMock.mock.calls.some((c) => String(c[0]).includes("9780134685990"))).toBe(true);
+
+    // Optional IndCat check (disabled vs authorized endpoint)
+    const indDisabled = await lookupIndCatByIsbn("9788196187279");
+    expect(indDisabled.status).toBe("skipped");
+
+    process.env.ENABLE_INFLIBNET_INDCAT = "true";
+    process.env.INFLIBNET_INDCAT_ENDPOINT = "https://indcat.example.ac.in/api/bib";
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          title: "Foundations of Digital Electronics",
+          authors: ["P. Sundaram"],
+          publisher: "Tamil Nadu Engineering Press",
+          year: "2023",
+          place: "Chennai",
+          pages: 340,
+          isbns: ["9788196187279"],
+        }),
+        { status: 200 }
+      )
+    );
+    const indFound = await lookupIndCatByIsbn("9788196187279");
+    expect(indFound.status).toBe("found");
+    expect(indFound.metadata?.metadata_source).toBe("inflibnet_indcat");
+
+    // Durable bulk queue persistence roundtrip
+    savePersistedBulkQueue([
+      {
+        id: "bq-1",
+        accessionNumber: "16543",
+        rawBarcode: "9788196187279",
+        detectedFormat: "ISBN-13",
+        status: "queued",
+        createdAt: "2026-12-01T00:00:00Z",
+        updatedAt: "2026-12-01T00:00:00Z",
+      },
+    ]);
+    const reloadedQueue = loadPersistedBulkQueue();
+    expect(reloadedQueue).toHaveLength(1);
+    expect(reloadedQueue[0]?.accessionNumber).toBe("16543");
   });
 });

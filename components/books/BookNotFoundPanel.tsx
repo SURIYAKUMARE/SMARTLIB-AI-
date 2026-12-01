@@ -41,6 +41,11 @@ const LOOKUP_STATUS_META: Record<
     badge: "API Auth Error",
     tone: "error",
   },
+  api_invalid_request: {
+    heading: "Invalid API Request or Configuration",
+    badge: "API Config Error",
+    tone: "error",
+  },
   api_quota_exceeded: {
     heading: "External API Quota Exceeded",
     badge: "Quota Exceeded",

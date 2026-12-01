@@ -28,6 +28,8 @@ const SOURCE_PRIORITY: Record<MetadataSource, number> = {
   worldcat: 79,
   publisher_site: 78,
   university_library: 77,
+  inflibnet_indcat: 76,
+  indian_isbn_agency: 76,
   open_library: 76,
   isbndb: 75,
   crossref: 74,

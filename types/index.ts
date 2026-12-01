@@ -19,6 +19,8 @@ export type MetadataSource =
   | "crossref"
   | "worldcat"
   | "isbndb"
+  | "inflibnet_indcat"
+  | "indian_isbn_agency"
   | "publisher_site"
   | "university_library"
   | "google_search"
@@ -48,6 +50,7 @@ export type DiscoveryStageKey =
   | "google_books"
   | "open_library"
   | "google_search"
+  | "additional_databases"
   | "gemini_research"
   | "openai_research"
   | "field_research"
@@ -158,10 +161,19 @@ export type LookupStatus =
   | "incomplete_metadata"
   | "invalid_checksum"
   | "not_found"
+  | "api_invalid_request"
   | "api_auth_error"
   | "api_quota_exceeded"
   | "network_error"
   | "non_isbn_unmapped";
+
+export type ProviderErrorCategory =
+  | "invalid_request"
+  | "auth_error"
+  | "permission_or_quota"
+  | "rate_limit"
+  | "server_error"
+  | "network_error";
 
 export interface ProviderStatus {
   provider: MetadataSource;
@@ -169,10 +181,14 @@ export interface ProviderStatus {
   status:
     | "found"
     | "not_found"
+    | "invalid_request"
     | "auth_error"
     | "quota_exceeded"
     | "network_error"
+    | "server_error"
     | "skipped";
+  httpStatus?: number;
+  errorCategory?: ProviderErrorCategory;
   message?: string;
 }
 
@@ -508,4 +524,30 @@ export interface DashboardStatsResponse {
     record_count: number;
     created_at: string;
   }>;
+}
+
+export type BulkQueueItemStatus =
+  | "queued"
+  | "researching"
+  | "ready_for_review"
+  | "needs_photos"
+  | "failed"
+  | "saved";
+
+export interface BulkResearchQueueItem {
+  id: string;
+  accessionNumber: string;
+  rawBarcode: string;
+  detectedFormat: BarcodeFormat;
+  status: BulkQueueItemStatus;
+  discoveryId?: string;
+  lookupStatus?: LookupStatus;
+  title?: string;
+  authors?: string[];
+  metadata?: NormalizedBookMetadata | null;
+  entrySnapshot?: ExcelBookEntry;
+  warnings?: string[];
+  errorMessage?: string;
+  createdAt: string;
+  updatedAt: string;
 }

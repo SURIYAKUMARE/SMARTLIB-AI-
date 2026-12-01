@@ -1,8 +1,10 @@
 import { NextResponse } from "next/server";
+import { z } from "zod";
 import { getAuthenticatedContext } from "@/lib/auth/session";
 import { mapBookCopyToExcelEntry } from "@/lib/excel/copyMapper";
 import { generateExportWorkbook } from "@/services/excelExportService";
 import { getCurrentDateInTimezone } from "@/lib/excel/constants";
+import { bookEntryFormSchema } from "@/lib/validation/bookSchema";
 import type { BookCopyRecord, ExcelBookEntry } from "@/types";
 
 export const runtime = "nodejs";
@@ -116,6 +118,55 @@ export async function GET(request: Request) {
           err instanceof Error
             ? `Excel export failed: ${err.message}`
             : "Excel export failed",
+      },
+      { status: 500 }
+    );
+  }
+}
+
+const batchExportSchema = z.object({
+  entries: z.array(bookEntryFormSchema).min(1).max(2000),
+});
+
+export async function POST(request: Request) {
+  const auth = await getAuthenticatedContext();
+  if (!auth.ok) return auth.response;
+
+  let body: unknown;
+  try {
+    body = await request.json();
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON body." }, { status: 400 });
+  }
+
+  const parsed = batchExportSchema.safeParse(body);
+  if (!parsed.success) {
+    return NextResponse.json(
+      { error: "Invalid batch export payload.", details: parsed.error.flatten() },
+      { status: 400 }
+    );
+  }
+
+  try {
+    const exported = await generateExportWorkbook(parsed.data.entries, {
+      timezone: "Asia/Kolkata",
+    });
+    return new NextResponse(new Uint8Array(exported.buffer), {
+      status: 200,
+      headers: {
+        "Content-Type":
+          "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "Content-Disposition": `attachment; filename="${exported.filename}"`,
+        "X-Record-Count": String(exported.recordCount),
+      },
+    });
+  } catch (err) {
+    return NextResponse.json(
+      {
+        error:
+          err instanceof Error
+            ? `Batch Excel export failed: ${err.message}`
+            : "Batch Excel export failed",
       },
       { status: 500 }
     );

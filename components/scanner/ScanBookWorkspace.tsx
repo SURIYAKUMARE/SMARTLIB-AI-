@@ -31,6 +31,7 @@ import { ocrExtractionToNormalizedMetadata } from "@/services/bookOcrParser";
 import type {
   BarcodeFormat,
   BookLookupResponse,
+  BulkResearchQueueItem,
   DiscoverySessionSnapshot,
   DiscoveryStageStatus,
   ExcelBookEntry,
@@ -97,12 +98,26 @@ export function ScanBookWorkspace({
   isBulkMode = false,
   sessionDefaults,
   fastVerifiedSave = false,
+  backgroundQueueMode = false,
+  externalLoadItem = null,
+  onExternalLoadConsumed,
+  onQueueBackgroundItem,
+  onSavedEntry,
   onStatsUpdate,
 }: {
   settings: LibrarySettings;
   isBulkMode?: boolean;
   sessionDefaults?: SessionDefaultsConfig;
   fastVerifiedSave?: boolean;
+  backgroundQueueMode?: boolean;
+  externalLoadItem?: BulkResearchQueueItem | null;
+  onExternalLoadConsumed?: () => void;
+  onQueueBackgroundItem?: (payload: {
+    accessionNumber: string;
+    rawBarcode: string;
+    detectedFormat: BarcodeFormat;
+  }) => void;
+  onSavedEntry?: (saved: ExcelBookEntry) => void;
   onStatsUpdate?: (updater: (prev: ScanSessionStats) => ScanSessionStats) => void;
 }) {
   const { toast } = useToast();
@@ -266,6 +281,60 @@ export function ScanBookWorkspace({
     },
     [accessionNumber, notFoundState?.lookupStatus, sessionDefaults, settings]
   );
+
+  React.useEffect(() => {
+    if (!externalLoadItem) return;
+    setAccessionNumber(externalLoadItem.accessionNumber);
+    if (externalLoadItem.metadata) {
+      populateFromMetadata(externalLoadItem.metadata, {
+        scannedBarcode: externalLoadItem.rawBarcode,
+        format: externalLoadItem.detectedFormat,
+        linkMapping: true,
+      });
+    } else if (externalLoadItem.entrySnapshot) {
+      setEntry(externalLoadItem.entrySnapshot);
+      setRawScannedBarcode(externalLoadItem.rawBarcode);
+      setDetectedFormat(externalLoadItem.detectedFormat);
+      setNotFoundState({
+        rawBarcode: externalLoadItem.rawBarcode,
+        detectedFormat: externalLoadItem.detectedFormat,
+        isIsbn: externalLoadItem.detectedFormat.startsWith("ISBN"),
+        lookupStatus: externalLoadItem.lookupStatus ?? "not_found",
+        providerStatuses: [],
+        warnings: externalLoadItem.warnings ?? [],
+        autoOpenPhotoFallback: true,
+      });
+      setShowForm(true);
+    } else {
+      setEntry(
+        applySessionDefaults(
+          createEmptyExcelBookEntry(
+            externalLoadItem.accessionNumber,
+            settings.default_timezone
+          ),
+          settings,
+          sessionDefaults
+        )
+      );
+      setNotFoundState({
+        rawBarcode: externalLoadItem.rawBarcode,
+        detectedFormat: externalLoadItem.detectedFormat,
+        isIsbn: externalLoadItem.detectedFormat.startsWith("ISBN"),
+        lookupStatus: externalLoadItem.lookupStatus ?? "not_found",
+        providerStatuses: [],
+        warnings: externalLoadItem.warnings ?? [],
+        autoOpenPhotoFallback: true,
+      });
+      setShowForm(true);
+    }
+    onExternalLoadConsumed?.();
+  }, [
+    externalLoadItem,
+    onExternalLoadConsumed,
+    populateFromMetadata,
+    sessionDefaults,
+    settings,
+  ]);
 
   const handleSelectOnlineCandidate = React.useCallback(
     (candidate: SecondarySearchCandidate, extraction: OcrExtractionResult | null) => {
@@ -487,6 +556,21 @@ export function ScanBookWorkspace({
         return;
       }
 
+      if (isBulkMode && backgroundQueueMode && onQueueBackgroundItem) {
+        onQueueBackgroundItem({
+          accessionNumber: accessionNumber.trim(),
+          rawBarcode: localValidation.rawBarcode,
+          detectedFormat: localValidation.format,
+        });
+        toast({
+          title: "Queued in Background",
+          description: `Accession #${accessionNumber.trim()} (${localValidation.rawBarcode}) added to background research queue.`,
+          variant: "info",
+        });
+        resetForNextBook(true);
+        return;
+      }
+
       setLookupLoading(true);
       setRawScannedBarcode(localValidation.rawBarcode);
       setDetectedFormat(localValidation.format);
@@ -545,8 +629,20 @@ export function ScanBookWorkspace({
         { key: "google_books", label: "Google Books", activeLabel: "Searching", state: "waiting" },
         { key: "open_library", label: "Open Library", activeLabel: "Searching", state: "waiting" },
         { key: "google_search", label: "Google Search", activeLabel: "Searching", state: "waiting" },
+        {
+          key: "additional_databases",
+          label: "Additional Databases",
+          activeLabel: "Searching",
+          state: "waiting",
+        },
         { key: "gemini_research", label: "Gemini AI", activeLabel: "Researching", state: "waiting" },
         { key: "openai_research", label: "OpenAI", activeLabel: "Researching", state: "waiting" },
+        {
+          key: "field_research",
+          label: "Field-Level Research",
+          activeLabel: "Finding missing fields",
+          state: "waiting",
+        },
         {
           key: "book_photo_scanner",
           label: "Book Photo Scanner",
@@ -579,6 +675,7 @@ export function ScanBookWorkspace({
           body: JSON.stringify({
             action: "discover",
             discoveryId: discId,
+            accessionNumber: accessionNumber.trim(),
             barcode: localValidation.rawBarcode,
             format: localValidation.format,
             deepMode,
@@ -1186,6 +1283,7 @@ export function ScanBookWorkspace({
               ? s.pendingCount + 1
               : s.pendingCount,
         }));
+        onSavedEntry?.(parsed.data);
 
         toast({
           title: "Book Saved Permanently",
@@ -1230,6 +1328,7 @@ export function ScanBookWorkspace({
       linkBarcodeMapping,
       metadataSource,
       notApplicableFields,
+      onSavedEntry,
       onStatsUpdate,
       rawScannedBarcode,
       refreshPendingCount,
@@ -1335,7 +1434,7 @@ export function ScanBookWorkspace({
               }}
               className="text-xs font-semibold text-[#065F46] hover:underline disabled:opacity-40 cursor-pointer"
             >
-              Scan Book Photos →
+              No Barcode? Scan Book Photos →
             </button>
             <button
               type="button"
@@ -1496,12 +1595,21 @@ export function ScanBookWorkspace({
             entry={entry}
             fieldSources={fieldSources}
             fieldProvenance={fieldProvenance}
+            sourceReferences={sourceReferences}
             verificationStatus={verificationStatus}
             notApplicableFields={notApplicableFields}
             researchingMissing={researchingMissing}
             deepResearching={deepResearching}
+            saving={saving}
             onFindMissingDetails={(labels) => void handleFindMissingDetails(labels, false)}
             onDeepResearch={handleDeepResearch}
+            onRetryFailedSources={() => {
+              if (rawScannedBarcode) {
+                void handleBarcodeCaptured(rawScannedBarcode, detectedFormat ?? undefined);
+              }
+            }}
+            onVerifyAndSave={() => void submitSave(false, "verified")}
+            onSaveAndNext={() => void submitSave(true)}
             onRequestPhotoCapture={(pageType) => {
               setRequestedPhotoSlot(pageType);
               setNotFoundState((prev) => ({

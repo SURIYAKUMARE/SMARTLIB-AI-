@@ -82,6 +82,8 @@ export const saveBookPayloadSchema = z.object({
       "crossref",
       "worldcat",
       "isbndb",
+      "inflibnet_indcat",
+      "indian_isbn_agency",
       "publisher_site",
       "university_library",
       "google_search",

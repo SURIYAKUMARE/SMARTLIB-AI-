@@ -78,7 +78,7 @@ vi.mock("@/lib/auth/session", async () => {
 
 import { POST as saveBookPost } from "@/app/api/books/route";
 import { DELETE as deleteBookDelete } from "@/app/api/books/[id]/route";
-import { GET as exportExcelGet } from "@/app/api/excel/export/route";
+import { GET as exportExcelGet, POST as exportExcelPost } from "@/app/api/excel/export/route";
 import { GET as lookupBookGet } from "@/app/api/books/lookup/route";
 import { POST as ocrExtractPost } from "@/app/api/ocr/extract/route";
 import { POST as discoverPost } from "@/app/api/books/discover/route";
@@ -518,5 +518,53 @@ describe("API route integration & authorization", () => {
     ]);
 
     fetchSpy.mockRestore();
+  });
+
+  it("supports POST /api/excel/export for bulk batch workbooks in exact 24-column template format", async () => {
+    const res = await exportExcelPost(
+      new Request("http://localhost/api/excel/export", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          entries: [
+            {
+              accessionNumber: "16543",
+              title: "Sample Indian Engineering Book",
+              subTitle: "",
+              author1: "R. Krishnan",
+              auth2: "",
+              auth3: "",
+              callNumber: "",
+              page: "320",
+              price: "",
+              edition: "1st",
+              volume: "",
+              dateOfEntry: "2026-12-01",
+              isbn13: "9788196187279",
+              publisherName: "Scholar Press",
+              publisherYear: "2024",
+              publisherPlace: "Chennai",
+              subjectName: "Engineering",
+              keyword: "Circuits",
+              department: "ECE",
+              location: "Main Stack",
+              bookType: "Book",
+              billNumber: "",
+              billDate: "",
+              state: "Available",
+            },
+          ],
+        }),
+      })
+    );
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get("X-Record-Count")).toBe("1");
+    const buf = Buffer.from(await res.arrayBuffer());
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(buf as unknown as ArrayBuffer);
+    const sheet1 = wb.getWorksheet("Sheet1");
+    expect(sheet1?.getRow(3).getCell(1).value).toBe("16543");
+    expect(sheet1?.getRow(3).getCell(13).value).toBe("9788196187279");
   });
 });

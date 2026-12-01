@@ -13,6 +13,7 @@ export const runtime = "nodejs";
 const discoverSchema = z.object({
   action: z.enum(["discover", "stop"]).optional().default("discover"),
   discoveryId: z.string().trim().max(80).optional(),
+  accessionNumber: z.string().trim().max(64).optional(),
   barcode: z.string().trim().min(1).max(120).optional(),
   format: z.string().trim().max(32).nullable().optional(),
   deepMode: z.boolean().optional().default(false),
@@ -54,7 +55,7 @@ export async function POST(request: Request) {
     if (!id) {
       return NextResponse.json({ error: "discoveryId is required to stop." }, { status: 400 });
     }
-    const cancelled = cancelDiscoverySession(id);
+    const cancelled = await cancelDiscoverySession(id, auth.ctx.supabase);
     return NextResponse.json({ cancelled, discoveryId: id });
   }
 
@@ -77,6 +78,7 @@ export async function POST(request: Request) {
   if (!wantsStream) {
     const result = await discoverBookPipeline({
       rawBarcode: parsed.data.barcode,
+      accessionNumber: parsed.data.accessionNumber,
       hintedFormat: parsed.data.format,
       supabase: auth.ctx.supabase,
       actorId: auth.ctx.userId,
@@ -101,6 +103,7 @@ export async function POST(request: Request) {
       try {
         const result = await discoverBookPipeline({
           rawBarcode: parsed.data.barcode!,
+          accessionNumber: parsed.data.accessionNumber,
           hintedFormat: parsed.data.format,
           supabase: auth.ctx.supabase,
           actorId: auth.ctx.userId,

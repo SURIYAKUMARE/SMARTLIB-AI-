@@ -16,6 +16,8 @@ const SOURCE_LABELS: Record<MetadataSource | "none", string> = {
   crossref: "Crossref Publishers",
   worldcat: "OCLC WorldCat",
   isbndb: "ISBNdb Catalogue",
+  inflibnet_indcat: "INFLIBNET IndCat",
+  indian_isbn_agency: "Indian ISBN Agency",
   publisher_site: "Publisher Website",
   university_library: "University Library",
   google_search: "Google Web Search",

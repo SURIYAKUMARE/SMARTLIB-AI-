@@ -703,8 +703,8 @@ export function BookPhotoScanner({
     <div className="rounded-xl border border-emerald-200 bg-white p-5 space-y-4 shadow-[0_1px_3px_rgba(15,23,42,0.04)]">
       {showFallbackNotice && (
         <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-3 text-sm font-medium text-[#065F46]">
-          Book details could not be identified using the barcode. Please capture the front and back
-          covers.
+          We could not identify this book using its barcode. Capture the book covers to continue AI
+          research.
         </div>
       )}
 

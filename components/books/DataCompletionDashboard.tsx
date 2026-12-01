@@ -8,6 +8,12 @@ import {
   Camera,
   Loader2,
   AlertCircle,
+  RotateCw,
+  ExternalLink,
+  Save,
+  ArrowRightCircle,
+  FileText,
+  Receipt,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -17,6 +23,7 @@ import type {
   FieldProvenance,
   MetadataSource,
   OcrPageType,
+  SourceReference,
   VerificationStatus,
 } from "@/types";
 
@@ -24,25 +31,36 @@ export function DataCompletionDashboard({
   entry,
   fieldSources,
   fieldProvenance = {},
+  sourceReferences = [],
   verificationStatus,
   notApplicableFields = [],
   researchingMissing = false,
   deepResearching = false,
+  saving = false,
   onFindMissingDetails,
   onDeepResearch,
+  onRetryFailedSources,
   onRequestPhotoCapture,
+  onVerifyAndSave,
+  onSaveAndNext,
 }: {
   entry: ExcelBookEntry;
   fieldSources: Record<string, MetadataSource | "manual">;
   fieldProvenance?: Record<string, FieldProvenance>;
+  sourceReferences?: SourceReference[];
   verificationStatus: VerificationStatus;
   notApplicableFields?: string[];
   researchingMissing?: boolean;
   deepResearching?: boolean;
+  saving?: boolean;
   onFindMissingDetails: (missingLabels: string[]) => void;
   onDeepResearch: () => void;
+  onRetryFailedSources?: () => void;
   onRequestPhotoCapture?: (pageType: OcrPageType) => void;
+  onVerifyAndSave?: () => void;
+  onSaveAndNext?: () => void;
 }) {
+  const [showSourcesDrawer, setShowSourcesDrawer] = React.useState(false);
   const summary = React.useMemo(
     () =>
       computeDataCompletionSummary({
@@ -78,7 +96,7 @@ export function DataCompletionDashboard({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
           <Button
             type="button"
             size="sm"
@@ -96,18 +114,133 @@ export function DataCompletionDashboard({
           <Button
             type="button"
             size="sm"
+            variant="outline"
             disabled={deepResearching || researchingMissing}
             onClick={onDeepResearch}
           >
             {deepResearching ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
             ) : (
-              <Radar className="h-3.5 w-3.5" />
+              <Radar className="h-3.5 w-3.5 text-[#065F46]" />
             )}
-            <span>Deep Research</span>
+            <span>Deep AI Research</span>
           </Button>
+          {onRetryFailedSources && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={deepResearching || researchingMissing}
+              onClick={onRetryFailedSources}
+            >
+              <RotateCw className="h-3.5 w-3.5" />
+              <span>Retry Failed Sources</span>
+            </Button>
+          )}
+          {onRequestPhotoCapture && (
+            <>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => onRequestPhotoCapture("front_cover")}
+              >
+                <Camera className="h-3.5 w-3.5" />
+                <span>Scan Book Photos</span>
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => onRequestPhotoCapture("copyright_page")}
+              >
+                <FileText className="h-3.5 w-3.5" />
+                <span>Scan Copyright Page</span>
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => onRequestPhotoCapture("purchase_invoice")}
+              >
+                <Receipt className="h-3.5 w-3.5" />
+                <span>Scan Purchase Invoice</span>
+              </Button>
+            </>
+          )}
+          <Button
+            type="button"
+            size="sm"
+            variant="secondary"
+            onClick={() => setShowSourcesDrawer((v) => !v)}
+          >
+            <ExternalLink className="h-3.5 w-3.5" />
+            <span>View Information Sources ({sourceReferences.length})</span>
+          </Button>
+          {onVerifyAndSave && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={saving}
+              onClick={onVerifyAndSave}
+            >
+              <Save className="h-3.5 w-3.5 text-[#065F46]" />
+              <span>Verify and Save</span>
+            </Button>
+          )}
+          {onSaveAndNext && (
+            <Button
+              type="button"
+              size="sm"
+              disabled={saving}
+              onClick={onSaveAndNext}
+            >
+              <span>Save and Scan Next</span>
+              <ArrowRightCircle className="h-3.5 w-3.5" />
+            </Button>
+          )}
         </div>
       </div>
+
+      {showSourcesDrawer && (
+        <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-1.5 text-xs">
+          <p className="font-semibold text-[#0F172A]">
+            Verified &amp; Grounded Information Sources
+          </p>
+          {sourceReferences.length === 0 ? (
+            <p className="text-[#64748B]">
+              No external URLs recorded yet for this book. Run Find Missing Details or Deep AI Research.
+            </p>
+          ) : (
+            <ul className="space-y-1">
+              {sourceReferences.map((ref, idx) => (
+                <li
+                  key={`${ref.provider}-${idx}`}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded bg-white px-2.5 py-1.5 border border-slate-200"
+                >
+                  <span className="text-[#0F172A] truncate">
+                    <strong className="text-[#065F46] uppercase text-[10px] mr-1.5">
+                      {ref.provider}
+                    </strong>
+                    {ref.title || ref.label}
+                  </span>
+                  {ref.url && (
+                    <a
+                      href={ref.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-[#065F46] hover:underline font-medium shrink-0"
+                    >
+                      Open Source
+                    </a>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
 
       {/* Metrics Strip */}
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-7">

@@ -3,6 +3,7 @@ import { getAuthenticatedContext } from "@/lib/auth/session";
 import {
   cancelDiscoverySession,
   getDiscoverySession,
+  getDurableDiscoverySession,
 } from "@/services/bookDiscoveryEngine";
 
 export const runtime = "nodejs";
@@ -17,7 +18,9 @@ export async function GET(request: Request) {
     return NextResponse.json({ error: "Missing `id` query parameter." }, { status: 400 });
   }
 
-  const snapshot = getDiscoverySession(discoveryId);
+  const snapshot =
+    getDiscoverySession(discoveryId) ??
+    (await getDurableDiscoverySession(discoveryId, auth.ctx.supabase));
   if (!snapshot) {
     return NextResponse.json({ error: "Discovery session not found." }, { status: 404 });
   }
@@ -35,6 +38,6 @@ export async function DELETE(request: Request) {
     return NextResponse.json({ error: "Missing `id` query parameter." }, { status: 400 });
   }
 
-  const cancelled = cancelDiscoverySession(discoveryId);
+  const cancelled = await cancelDiscoverySession(discoveryId, auth.ctx.supabase);
   return NextResponse.json({ cancelled, discoveryId });
 }

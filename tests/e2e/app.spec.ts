@@ -133,10 +133,11 @@ test.describe("SmartLib AI UI & Responsive Verification", () => {
     await expect(page.getByRole("heading", { name: "Effective Java" })).toBeVisible();
     await expect(page.getByText("Data Completion Dashboard (24 Excel Fields)")).toBeVisible();
     await expect(page.getByRole("button", { name: /Find Missing Details/i })).toBeVisible();
-    await expect(page.getByRole("button", { name: /Deep Research/i })).toBeVisible();
+    await expect(page.getByRole("button", { name: /Deep AI Research/i })).toBeVisible();
     await expect(page.getByLabel(/#1\s*Accession Number/i)).toHaveValue("000125");
     await expect(page.getByLabel(/#13\s*ISBN 13/i)).toHaveValue("9780134685991");
-    await expect(page.getByRole("button", { name: /Save and Scan Next/i })).toBeVisible();
+    await expect(page.getByRole("button", { name: /Save and Scan Next/i }).first()).toBeVisible();
+    await expect(page.getByRole("button", { name: /Save and Scan Next/i }).last()).toBeVisible();
 
     const overflow = await page.evaluate(
       () => document.documentElement.scrollWidth > window.innerWidth
@@ -152,6 +153,12 @@ test.describe("SmartLib AI UI & Responsive Verification", () => {
 
     for (const route of ["/scanner-test", "/bulk-entry", "/import", "/export", "/settings"]) {
       await page.goto(route);
+      if (route === "/bulk-entry") {
+        await expect(
+          page.getByText(/Background Research & Pending Verification Queue/i)
+        ).toBeVisible({ timeout: 15000 });
+        await expect(page.getByRole("button", { name: /Export Session Batch/i })).toBeVisible();
+      }
       const overflow = await page.evaluate(
         () => document.documentElement.scrollWidth > window.innerWidth
       );
@@ -195,7 +202,7 @@ test.describe("SmartLib AI UI & Responsive Verification", () => {
       requiresPhotoFallback: true,
       warnings: [
         "Checksum mismatch detected on printed barcode.",
-        "Book details could not be identified using the barcode. Please capture the front and back covers.",
+        "We could not identify this book using its barcode. Capture the book covers to continue AI research.",
       ],
       providerStatuses: [],
       stages: [
