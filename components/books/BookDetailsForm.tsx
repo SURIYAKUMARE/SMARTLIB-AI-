@@ -11,6 +11,7 @@ import {
   CheckCircle2,
   Loader2,
   Sparkles,
+  Trash2,
 } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -179,6 +180,7 @@ export function BookDetailsForm({
   onSave,
   onSaveAndNext,
   onRescan,
+  onClear,
   onCancel,
   onAiAutoFillFromForm,
   aiFillingFromForm = false,
@@ -204,6 +206,7 @@ export function BookDetailsForm({
   onSave: () => void;
   onSaveAndNext?: () => void;
   onRescan?: () => void;
+  onClear?: () => void;
   onCancel?: () => void;
   onAiAutoFillFromForm?: () => void;
   aiFillingFromForm?: boolean;
@@ -588,6 +591,18 @@ export function BookDetailsForm({
               >
                 <RotateCcw className="h-4 w-4" />
                 <span>Rescan Barcode</span>
+              </Button>
+            )}
+            {onClear && (
+              <Button
+                type="button"
+                variant="outline"
+                onClick={onClear}
+                disabled={saving}
+                className="border-red-200 text-[#DC2626] hover:bg-red-50 hover:text-[#B91C1C]"
+              >
+                <Trash2 className="h-4 w-4" />
+                <span>Clear Form</span>
               </Button>
             )}
             {onCancel && (

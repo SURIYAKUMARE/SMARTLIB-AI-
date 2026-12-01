@@ -6,6 +6,8 @@ import { ManualScanner } from "@/components/scanner/ManualScanner";
 import { CameraScanner, type CameraScanMode } from "@/components/scanner/CameraScanner";
 import { BookPhotoScanner, type PhotoSlotItem } from "@/components/scanner/BookPhotoScanner";
 import { BookDetailsForm } from "@/components/books/BookDetailsForm";
+import { AllBooksClient } from "@/components/books/AllBooksClient";
+import { ToastProvider } from "@/components/ui/toast";
 import { createEmptyExcelBookEntry } from "@/lib/excel/constants";
 import { DEFAULT_LIBRARY_SETTINGS } from "@/hooks/useSettings";
 
@@ -389,5 +391,152 @@ describe("Scanner & BookDetailsForm Components", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /AI Fill Details from Title & Author/i }));
     expect(onAiFill).toHaveBeenCalledTimes(1);
+  });
+
+  it("BookDetailsForm triggers Clear Form when onClear is provided", () => {
+    const entry = createEmptyExcelBookEntry("000889");
+    const onClear = vi.fn();
+    render(
+      <BookDetailsForm
+        entry={entry}
+        onChange={vi.fn()}
+        fieldSources={{}}
+        settings={DEFAULT_LIBRARY_SETTINGS}
+        verificationStatus="pending_verification"
+        onVerificationStatusChange={vi.fn()}
+        onSave={vi.fn()}
+        onClear={onClear}
+      />
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Clear Form/i }));
+    expect(onClear).toHaveBeenCalledTimes(1);
+  });
+
+  it("AllBooksClient supports Delete Selected, Clear Selection, and Clear & Delete All confirmations", async () => {
+    let booksList = [
+      {
+        id: "copy-1",
+        book_id: "b-1",
+        accession_number: "000101",
+        verification_status: "verified",
+        department: "CSE",
+        location: "Main Stack",
+        book_type: "Book",
+        date_of_entry: "2026-12-01",
+        excelEntry: {
+          ...createEmptyExcelBookEntry("000101"),
+          title: "Effective Java",
+          author1: "Joshua Bloch",
+          isbn13: "9780134685991",
+        },
+      },
+      {
+        id: "copy-2",
+        book_id: "b-2",
+        accession_number: "000102",
+        verification_status: "verified",
+        department: "CSE",
+        location: "Main Stack",
+        book_type: "Book",
+        date_of_entry: "2026-12-01",
+        excelEntry: {
+          ...createEmptyExcelBookEntry("000102"),
+          title: "Clean Code",
+          author1: "Robert C. Martin",
+          isbn13: "9780132350884",
+        },
+      },
+    ];
+
+    const deleteBodies: Array<Record<string, unknown>> = [];
+    const mockFetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/api/settings")) {
+        return new Response(JSON.stringify(DEFAULT_LIBRARY_SETTINGS), {
+          status: 200,
+        });
+      }
+      if (url.includes("/api/books") && init?.method === "DELETE") {
+        const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+        deleteBodies.push(body);
+        if (body.action === "delete_selected") {
+          const ids = new Set((body.ids as string[]) ?? []);
+          booksList = booksList.filter((b) => !ids.has(b.id));
+          return new Response(
+            JSON.stringify({ success: true, action: "delete_selected", deletedCount: ids.size }),
+            { status: 200 }
+          );
+        }
+        if (body.action === "delete_all") {
+          const count = booksList.length;
+          booksList = [];
+          return new Response(
+            JSON.stringify({ success: true, action: "delete_all", deletedCount: count }),
+            { status: 200 }
+          );
+        }
+      }
+      if (url.includes("/api/books")) {
+        return new Response(
+          JSON.stringify({
+            items: booksList,
+            total: booksList.length,
+            page: 1,
+            pageSize: 25,
+            totalPages: booksList.length > 0 ? 1 : 0,
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    render(
+      <ToastProvider>
+        <AllBooksClient userRole="administrator" />
+      </ToastProvider>
+    );
+
+    await screen.findByText("Effective Java");
+
+    // Select first book row -> Delete Selected & Clear Selection appear
+    fireEvent.click(screen.getByLabelText("Select Accession 000101"));
+    expect(screen.getByRole("button", { name: /Clear Selection \(1\)/i })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Delete Selected \(1\)/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Confirm Delete Selected \(1\)/i }));
+
+    await waitFor(() => {
+      expect(deleteBodies[0]).toEqual({ action: "delete_selected", ids: ["copy-1"] });
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByText("Effective Java")).not.toBeInTheDocument();
+    });
+    expect(screen.getByText("Clean Code")).toBeInTheDocument();
+
+    // Clear & Delete All
+    fireEvent.click(screen.getByRole("button", { name: /Clear & Delete All/i }));
+    const deleteAllBtn = screen.getByRole("button", { name: /^Delete All Books$/i });
+    expect(deleteAllBtn).toBeDisabled();
+
+    fireEvent.change(screen.getByLabelText("Type DELETE ALL to confirm"), {
+      target: { value: "DELETE ALL" },
+    });
+    expect(deleteAllBtn).toBeEnabled();
+    fireEvent.click(deleteAllBtn);
+
+    await waitFor(() => {
+      expect(deleteBodies[1]).toEqual({
+        action: "delete_all",
+        confirmText: "DELETE ALL",
+        clearIsbnCache: true,
+        clearScanHistory: false,
+      });
+    });
+
+    await screen.findByText("No book records matched");
+    mockFetch.mockRestore();
   });
 });

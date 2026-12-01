@@ -78,7 +78,8 @@ vi.mock("@/lib/auth/session", async () => {
   };
 });
 
-import { POST as saveBookPost } from "@/app/api/books/route";
+import { getAuthenticatedContext } from "@/lib/auth/session";
+import { POST as saveBookPost, DELETE as deleteBooksBulk } from "@/app/api/books/route";
 import { DELETE as deleteBookDelete } from "@/app/api/books/[id]/route";
 import { GET as exportExcelGet, POST as exportExcelPost } from "@/app/api/excel/export/route";
 import { GET as lookupBookGet } from "@/app/api/books/lookup/route";
@@ -682,5 +683,164 @@ describe("API route integration & authorization", () => {
     expect(data.mergedMetadata?.page_count).toBe(416);
 
     fetchSpy.mockRestore();
+  });
+
+  it("supports DELETE /api/books for delete_selected and delete_all with RBAC and DELETE ALL confirmation", async () => {
+    // Librarians are forbidden (403)
+    mockAuthState.role = "librarian";
+    const forbiddenRes = await deleteBooksBulk(
+      new Request("http://localhost/api/books", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "delete_selected", ids: ["copy-1"] }),
+      })
+    );
+    expect(forbiddenRes.status).toBe(403);
+
+    mockAuthState.role = "administrator";
+
+    // Wrong confirm text for delete_all -> 400
+    const badConfirm = await deleteBooksBulk(
+      new Request("http://localhost/api/books", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "delete_all", confirmText: "WRONG" }),
+      })
+    );
+    expect(badConfirm.status).toBe(400);
+
+    // Local Supabase mock for delete_selected
+    const auditInserts: Array<Record<string, unknown>> = [];
+    const deletedTables: Array<{ table: string; op: string; arg: unknown }> = [];
+    const buildDeleteSupabase = () =>
+      ({
+        from: (table: string) => {
+          const chain: Record<string, unknown> = {
+            select: (_cols?: string, opts?: { count?: string; head?: boolean }) => {
+              if (opts?.head && table === "book_copies") {
+                return Promise.resolve({ count: 2, error: null });
+              }
+              if (opts?.head && table === "books") {
+                return Promise.resolve({ count: 1, error: null });
+              }
+              return chain;
+            },
+            in: (col: string, val: unknown) => {
+              if (table === "book_copies" && col === "id") {
+                return Promise.resolve({
+                  data: [
+                    { id: "copy-1", accession_number: "000101", book_id: "book-1" },
+                    { id: "copy-2", accession_number: "000102", book_id: "book-1" },
+                  ],
+                  error: null,
+                });
+              }
+              if (table === "book_copies" && col === "book_id") {
+                return Promise.resolve({ data: [], error: null });
+              }
+              deletedTables.push({ table, op: `in:${col}`, arg: val });
+              return Promise.resolve({ error: null });
+            },
+            delete: () => ({
+              in: async (col: string, val: unknown) => {
+                deletedTables.push({ table, op: `delete.in:${col}`, arg: val });
+                return { error: null };
+              },
+              not: async (col: string, op: string, val: unknown) => {
+                deletedTables.push({ table, op: `delete.not:${col}:${op}`, arg: val });
+                return { error: null };
+              },
+            }),
+            insert: async (payload: Record<string, unknown>) => {
+              auditInserts.push(payload);
+              return { error: null };
+            },
+          };
+          return chain;
+        },
+      }) as unknown as Awaited<ReturnType<typeof getAuthenticatedContext>> extends {
+        ok: true;
+        ctx: infer C;
+      }
+        ? C extends { supabase: infer S }
+          ? S
+          : never
+        : never;
+
+    const adminProfile: Profile = {
+      id: "admin-1",
+      full_name: "Admin",
+      email: "admin@college.edu",
+      role: "administrator",
+      is_active: true,
+      created_at: "2026-12-01T00:00:00Z",
+      updated_at: "2026-12-01T00:00:00Z",
+    };
+
+    vi.mocked(getAuthenticatedContext).mockResolvedValueOnce({
+      ok: true,
+      ctx: {
+        userId: "admin-1",
+        email: "admin@college.edu",
+        profile: adminProfile,
+        supabase: buildDeleteSupabase(),
+      },
+    });
+
+    const delSelRes = await deleteBooksBulk(
+      new Request("http://localhost/api/books", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "delete_selected", ids: ["copy-1", "copy-2"] }),
+      })
+    );
+    expect(delSelRes.status).toBe(200);
+    const delSelBody = (await delSelRes.json()) as {
+      success: boolean;
+      deletedCount: number;
+      orphanedBooksRemoved: number;
+    };
+    expect(delSelBody.success).toBe(true);
+    expect(delSelBody.deletedCount).toBe(2);
+    expect(delSelBody.orphanedBooksRemoved).toBe(1);
+    expect(
+      deletedTables.some(
+        (d) => d.table === "books" && d.op === "delete.in:id"
+      )
+    ).toBe(true);
+
+    // Clear & Delete All
+    vi.mocked(getAuthenticatedContext).mockResolvedValueOnce({
+      ok: true,
+      ctx: {
+        userId: "admin-1",
+        email: "admin@college.edu",
+        profile: adminProfile,
+        supabase: buildDeleteSupabase(),
+      },
+    });
+
+    const delAllRes = await deleteBooksBulk(
+      new Request("http://localhost/api/books", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "delete_all",
+          confirmText: "DELETE ALL",
+          clearIsbnCache: true,
+          clearScanHistory: true,
+        }),
+      })
+    );
+    expect(delAllRes.status).toBe(200);
+    const delAllBody = (await delAllRes.json()) as {
+      success: boolean;
+      action: string;
+      deletedCount: number;
+    };
+    expect(delAllBody.success).toBe(true);
+    expect(delAllBody.action).toBe("delete_all");
+    expect(delAllBody.deletedCount).toBe(2);
+    expect(auditInserts.some((a) => a.action === "delete_all_book_copies")).toBe(true);
   });
 });

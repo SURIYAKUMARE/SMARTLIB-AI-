@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { getAuthenticatedContext, requireRole } from "@/lib/auth/session";
+import { deleteBookCopiesByIds } from "@/lib/db/bookDeletion";
 import { bookEntryFormSchema } from "@/lib/validation/bookSchema";
 import { normalizeTextList } from "@/lib/metadata/normalize";
 import { mapBookCopyToExcelEntry } from "@/lib/excel/copyMapper";
@@ -215,28 +216,13 @@ export async function DELETE(
   const { id } = await context.params;
   const { supabase, userId } = auth.ctx;
 
-  const { data: existing } = await supabase
-    .from("book_copies")
-    .select("id, accession_number, book_id")
-    .eq("id", id)
-    .maybeSingle();
-
-  if (!existing) {
+  const deleted = await deleteBookCopiesByIds(supabase, userId, [id]);
+  if (deleted.error) {
+    return NextResponse.json({ error: deleted.error }, { status: 500 });
+  }
+  if (!deleted.result || deleted.result.deletedCount === 0) {
     return NextResponse.json({ error: "Book record not found." }, { status: 404 });
   }
-
-  const { error } = await supabase.from("book_copies").delete().eq("id", id);
-  if (error) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
-  }
-
-  await supabase.from("audit_logs").insert({
-    actor_id: userId,
-    action: "delete_book_copy",
-    entity_type: "book_copy",
-    entity_id: id,
-    details: { accession_number: existing.accession_number },
-  });
 
   return NextResponse.json({ success: true, deletedId: id });
 }

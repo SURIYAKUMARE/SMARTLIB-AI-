@@ -3,14 +3,21 @@
 import * as React from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { ArrowLeft, Loader2, History } from "lucide-react";
+import { ArrowLeft, Loader2, History, Trash2 } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { BookPreviewCard } from "@/components/books/BookPreviewCard";
 import { BookDetailsForm } from "@/components/books/BookDetailsForm";
 import { useSettings } from "@/hooks/useSettings";
 import { useToast } from "@/components/ui/toast";
-import type { BookCopyRecord, ExcelBookEntry, VerificationStatus } from "@/types";
+import type { BookCopyRecord, ExcelBookEntry, UserRole, VerificationStatus } from "@/types";
 
 interface AuditEntry {
   id: string;
@@ -20,13 +27,21 @@ interface AuditEntry {
   actor?: { full_name?: string; email?: string } | null;
 }
 
-export function BookDetailClient({ id }: { id: string }) {
+export function BookDetailClient({
+  id,
+  userRole = "administrator",
+}: {
+  id: string;
+  userRole?: UserRole;
+}) {
   const router = useRouter();
   const { toast } = useToast();
   const { settings } = useSettings();
 
   const [loading, setLoading] = React.useState(true);
   const [saving, setSaving] = React.useState(false);
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = React.useState(false);
+  const [deleting, setDeleting] = React.useState(false);
   const [copy, setCopy] = React.useState<BookCopyRecord | null>(null);
   const [entry, setEntry] = React.useState<ExcelBookEntry | null>(null);
   const [verificationStatus, setVerificationStatus] =
@@ -92,6 +107,32 @@ export function BookDetailClient({ id }: { id: string }) {
     }
   };
 
+  const handleDeleteBook = async () => {
+    setDeleting(true);
+    try {
+      const res = await fetch(`/api/books/${id}`, { method: "DELETE" });
+      const body = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        toast({
+          title: "Delete Failed",
+          description: body.error ?? `HTTP ${res.status}`,
+          variant: "error",
+        });
+        return;
+      }
+      toast({
+        title: "Book Deleted",
+        description: `Accession #${entry?.accessionNumber ?? ""} removed permanently.`,
+        variant: "success",
+      });
+      setDeleteConfirmOpen(false);
+      router.push("/books");
+      router.refresh();
+    } finally {
+      setDeleting(false);
+    }
+  };
+
   if (loading) {
     return (
       <div className="flex items-center gap-2 rounded-xl border border-slate-200 bg-white p-6 text-sm text-[#64748B]">
@@ -116,13 +157,24 @@ export function BookDetailClient({ id }: { id: string }) {
 
   return (
     <div className="space-y-5">
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <Button asChild variant="outline" size="sm">
           <Link href="/books">
             <ArrowLeft className="h-4 w-4" />
             <span>Back to All Books</span>
           </Link>
         </Button>
+        {userRole === "administrator" && (
+          <Button
+            type="button"
+            variant="destructive"
+            size="sm"
+            onClick={() => setDeleteConfirmOpen(true)}
+          >
+            <Trash2 className="h-4 w-4" />
+            <span>Delete Book</span>
+          </Button>
+        )}
       </div>
 
       <BookPreviewCard
@@ -175,6 +227,41 @@ export function BookDetailClient({ id }: { id: string }) {
           )}
         </CardContent>
       </Card>
+
+      <Dialog
+        open={deleteConfirmOpen}
+        onOpenChange={(o) => !o && !deleting && setDeleteConfirmOpen(false)}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Confirm Book Deletion</DialogTitle>
+            <DialogDescription>
+              Are you sure you want to permanently delete Accession{" "}
+              <strong className="font-mono text-[#0F172A]">{entry.accessionNumber}</strong> (
+              {entry.title})?
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex justify-end gap-2 pt-2">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setDeleteConfirmOpen(false)}
+              disabled={deleting}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              onClick={() => void handleDeleteBook()}
+              disabled={deleting}
+            >
+              {deleting && <Loader2 className="h-4 w-4 animate-spin" />}
+              <span>Delete Book</span>
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

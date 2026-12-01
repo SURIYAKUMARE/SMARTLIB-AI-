@@ -409,4 +409,160 @@ test.describe("SmartLib AI UI & Responsive Verification", () => {
     await expect(page.getByLabel(/#16\s*Publisher Place/i)).toHaveValue("Boston");
     await expect(page.getByLabel(/#17\s*Subject Name/i)).toHaveValue("Programming Languages");
   });
+
+  test("All Books catalogue supports Clear Filters, Clear Selection, Delete Selected, and Clear & Delete All", async ({
+    page,
+  }) => {
+    let catalogRows = [
+      {
+        id: "copy-e2e-1",
+        book_id: "book-e2e-1",
+        accession_number: "000111",
+        department: "CSE",
+        location: "Main Stack",
+        book_type: "Book",
+        date_of_entry: "2026-12-01",
+        verification_status: "verified",
+        excelEntry: {
+          accessionNumber: "000111",
+          title: "Effective Java",
+          subTitle: "",
+          author1: "Joshua Bloch",
+          auth2: "",
+          auth3: "",
+          callNumber: "",
+          page: "416",
+          price: "",
+          edition: "3rd",
+          volume: "",
+          dateOfEntry: "2026-12-01",
+          isbn13: "9780134685991",
+          publisherName: "Addison-Wesley",
+          publisherYear: "2018",
+          publisherPlace: "Boston",
+          subjectName: "Computer Science",
+          keyword: "Java",
+          department: "CSE",
+          location: "Main Stack",
+          bookType: "Book",
+          billNumber: "",
+          billDate: "",
+          state: "Available",
+        },
+      },
+      {
+        id: "copy-e2e-2",
+        book_id: "book-e2e-2",
+        accession_number: "000112",
+        department: "CSE",
+        location: "Main Stack",
+        book_type: "Book",
+        date_of_entry: "2026-12-01",
+        verification_status: "verified",
+        excelEntry: {
+          accessionNumber: "000112",
+          title: "Clean Code",
+          subTitle: "",
+          author1: "Robert C. Martin",
+          auth2: "",
+          auth3: "",
+          callNumber: "",
+          page: "464",
+          price: "",
+          edition: "1st",
+          volume: "",
+          dateOfEntry: "2026-12-01",
+          isbn13: "9780132350884",
+          publisherName: "Prentice Hall",
+          publisherYear: "2008",
+          publisherPlace: "",
+          subjectName: "Software Engineering",
+          keyword: "Clean Code",
+          department: "CSE",
+          location: "Main Stack",
+          bookType: "Book",
+          billNumber: "",
+          billDate: "",
+          state: "Available",
+        },
+      },
+    ];
+
+    const deletePayloads: Array<Record<string, unknown>> = [];
+    await page.route("**/api/books**", async (route) => {
+      const req = route.request();
+      if (req.method() === "DELETE") {
+        const body = req.postDataJSON() as Record<string, unknown>;
+        deletePayloads.push(body);
+        if (body.action === "delete_selected") {
+          const ids = new Set((body.ids as string[]) ?? []);
+          catalogRows = catalogRows.filter((r) => !ids.has(r.id));
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({ success: true, deletedCount: ids.size }),
+          });
+          return;
+        }
+        if (body.action === "delete_all") {
+          const cnt = catalogRows.length;
+          catalogRows = [];
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({ success: true, deletedCount: cnt }),
+          });
+          return;
+        }
+      }
+
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          items: catalogRows,
+          total: catalogRows.length,
+          page: 1,
+          pageSize: 25,
+          totalPages: catalogRows.length > 0 ? 1 : 0,
+        }),
+      });
+    });
+
+    await page.goto("/books");
+    await expect(page.getByText("Effective Java")).toBeVisible();
+    await expect(page.getByText("Clean Code")).toBeVisible();
+
+    // Clear Filters convenience control
+    const searchInput = page.getByPlaceholder(/Search by Accession/i);
+    await searchInput.fill("Java");
+    await expect(page.getByRole("button", { name: /Clear Filters/i })).toBeVisible();
+    await page.getByRole("button", { name: /Clear Filters/i }).click();
+    await expect(searchInput).toHaveValue("");
+
+    // Select 1 book -> Delete Selected
+    await page.getByLabel("Select Accession 000111").click();
+    await expect(page.getByRole("button", { name: /Clear Selection \(1\)/i })).toBeVisible();
+    await page.getByRole("button", { name: /Delete Selected \(1\)/i }).click();
+    await page.getByRole("button", { name: /Confirm Delete Selected \(1\)/i }).click();
+
+    await expect.poll(() => deletePayloads.length).toBeGreaterThanOrEqual(1);
+    expect(deletePayloads[0]).toEqual({
+      action: "delete_selected",
+      ids: ["copy-e2e-1"],
+    });
+    await expect(page.getByText("Clean Code")).toBeVisible();
+
+    // Clear & Delete All
+    await page.getByRole("button", { name: /Clear & Delete All/i }).click();
+    await page.getByLabel("Type DELETE ALL to confirm").fill("DELETE ALL");
+    await page.getByRole("button", { name: /^Delete All Books$/i }).click();
+
+    await expect.poll(() => deletePayloads.length).toBeGreaterThanOrEqual(2);
+    expect(deletePayloads[1]).toMatchObject({
+      action: "delete_all",
+      confirmText: "DELETE ALL",
+    });
+    await expect(page.getByText("No book records matched")).toBeVisible();
+  });
 });

@@ -1754,6 +1754,15 @@ export function ScanBookWorkspace({
             >
               Enter manually →
             </button>
+            {(accessionNumber.trim() || showForm || capturedPhotos.length > 0 || notFoundState) && (
+              <button
+                type="button"
+                onClick={() => resetForNextBook(false)}
+                className="text-xs font-medium text-[#DC2626] hover:underline cursor-pointer"
+              >
+                Clear All
+              </button>
+            )}
           </div>
         </div>
 
@@ -2054,6 +2063,7 @@ export function ScanBookWorkspace({
               setNotFoundState(null);
               setScannerReadyPulse((p) => p + 1);
             }}
+            onClear={() => resetForNextBook(false)}
             onCancel={() => {
               setShowForm(false);
               setNotFoundState(null);

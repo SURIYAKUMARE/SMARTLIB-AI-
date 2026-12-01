@@ -12,6 +12,8 @@ import {
   ChevronRight,
   Loader2,
   BookOpen,
+  X,
+  AlertTriangle,
 } from "lucide-react";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -59,7 +61,36 @@ export function AllBooksClient({ userRole }: { userRole: UserRole }) {
 
   const [selectedIds, setSelectedIds] = React.useState<Set<string>>(new Set());
   const [deleteTarget, setDeleteTarget] = React.useState<CatalogItem | null>(null);
+  const [bulkDeleteOpen, setBulkDeleteOpen] = React.useState(false);
+  const [deleteAllOpen, setDeleteAllOpen] = React.useState(false);
+  const [deleteAllConfirmText, setDeleteAllConfirmText] = React.useState("");
+  const [clearCacheOnDeleteAll, setClearCacheOnDeleteAll] = React.useState(true);
+  const [clearHistoryOnDeleteAll, setClearHistoryOnDeleteAll] = React.useState(false);
   const [deleting, setDeleting] = React.useState(false);
+
+  const hasActiveFilters = Boolean(
+    search.trim() ||
+      department ||
+      location ||
+      publisher.trim() ||
+      bookType ||
+      verificationStatus ||
+      dateFrom ||
+      dateTo
+  );
+
+  const handleClearFilters = () => {
+    setSearch("");
+    setDebouncedSearch("");
+    setDepartment("");
+    setLocation("");
+    setPublisher("");
+    setBookType("");
+    setVerificationStatus("");
+    setDateFrom("");
+    setDateTo("");
+    setPage(1);
+  };
 
   React.useEffect(() => {
     const t = setTimeout(() => {
@@ -187,7 +218,88 @@ export function AllBooksClient({ userRole }: { userRole: UserRole }) {
         description: `Accession #${deleteTarget.accession_number} removed.`,
         variant: "success",
       });
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        next.delete(deleteTarget.id);
+        return next;
+      });
       setDeleteTarget(null);
+      void fetchCatalogue();
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const handleConfirmDeleteSelected = async () => {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) return;
+    setDeleting(true);
+    try {
+      const res = await fetch("/api/books", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "delete_selected", ids }),
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        deletedCount?: number;
+        error?: string;
+      };
+      if (!res.ok) {
+        toast({
+          title: "Delete Selected Failed",
+          description: body.error ?? `HTTP ${res.status}`,
+          variant: "error",
+        });
+        return;
+      }
+      toast({
+        title: "Selected Books Deleted",
+        description: `Permanently removed ${body.deletedCount ?? ids.length} selected book record(s).`,
+        variant: "success",
+      });
+      setSelectedIds(new Set());
+      setBulkDeleteOpen(false);
+      void fetchCatalogue();
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const handleConfirmDeleteAll = async () => {
+    if (deleteAllConfirmText.trim().toUpperCase() !== "DELETE ALL") return;
+    setDeleting(true);
+    try {
+      const res = await fetch("/api/books", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "delete_all",
+          confirmText: "DELETE ALL",
+          clearIsbnCache: clearCacheOnDeleteAll,
+          clearScanHistory: clearHistoryOnDeleteAll,
+        }),
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        deletedCount?: number;
+        error?: string;
+      };
+      if (!res.ok) {
+        toast({
+          title: "Clear All Failed",
+          description: body.error ?? `HTTP ${res.status}`,
+          variant: "error",
+        });
+        return;
+      }
+      toast({
+        title: "All Books Deleted",
+        description: `Cleared ${body.deletedCount ?? 0} book record(s) from the library catalogue.`,
+        variant: "success",
+      });
+      setSelectedIds(new Set());
+      setDeleteAllConfirmText("");
+      setDeleteAllOpen(false);
+      setPage(1);
       void fetchCatalogue();
     } finally {
       setDeleting(false);
@@ -217,15 +329,58 @@ export function AllBooksClient({ userRole }: { userRole: UserRole }) {
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              {selectedIds.size > 0 && (
-                <Button type="button" size="sm" onClick={handleExportSelected}>
-                  <Download className="h-4 w-4" />
-                  <span>Export Selected ({selectedIds.size})</span>
+              {hasActiveFilters && (
+                <Button type="button" size="sm" variant="ghost" onClick={handleClearFilters}>
+                  <X className="h-4 w-4" />
+                  <span>Clear Filters</span>
                 </Button>
+              )}
+              {selectedIds.size > 0 && (
+                <>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setSelectedIds(new Set())}
+                  >
+                    <X className="h-4 w-4" />
+                    <span>Clear Selection ({selectedIds.size})</span>
+                  </Button>
+                  <Button type="button" size="sm" onClick={handleExportSelected}>
+                    <Download className="h-4 w-4" />
+                    <span>Export Selected ({selectedIds.size})</span>
+                  </Button>
+                  {userRole === "administrator" && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="destructive"
+                      onClick={() => setBulkDeleteOpen(true)}
+                    >
+                      <Trash2 className="h-4 w-4" />
+                      <span>Delete Selected ({selectedIds.size})</span>
+                    </Button>
+                  )}
+                </>
               )}
               <Button asChild size="sm" variant="outline">
                 <Link href="/export">Export All</Link>
               </Button>
+              {userRole === "administrator" && total > 0 && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    setDeleteAllConfirmText("");
+                    setDeleteAllOpen(true);
+                  }}
+                  className="border-red-200 text-[#DC2626] hover:bg-red-50 hover:text-[#B91C1C]"
+                >
+                  <Trash2 className="h-4 w-4" />
+                  <span>Clear &amp; Delete All</span>
+                </Button>
+              )}
             </div>
           </div>
 
@@ -239,7 +394,7 @@ export function AllBooksClient({ userRole }: { userRole: UserRole }) {
               aria-label="Filter by Department"
             >
               <option value="">All Departments</option>
-              {settings.departments.map((d) => (
+              {(settings.departments ?? []).map((d) => (
                 <option key={d.id} value={d.name}>
                   {d.name}
                 </option>
@@ -255,7 +410,7 @@ export function AllBooksClient({ userRole }: { userRole: UserRole }) {
               aria-label="Filter by Location"
             >
               <option value="">All Locations</option>
-              {settings.locations.map((l) => (
+              {(settings.locations ?? []).map((l) => (
                 <option key={l.id} value={l.name}>
                   {l.name}
                 </option>
@@ -543,6 +698,119 @@ export function AllBooksClient({ userRole }: { userRole: UserRole }) {
             >
               {deleting && <Loader2 className="h-4 w-4 animate-spin" />}
               <span>Delete Record</span>
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* Delete Selected Confirmation Dialog */}
+      <Dialog open={bulkDeleteOpen} onOpenChange={(o) => !o && !deleting && setBulkDeleteOpen(false)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Delete Selected Books ({selectedIds.size})</DialogTitle>
+            <DialogDescription>
+              Are you sure you want to permanently delete{" "}
+              <strong className="text-[#0F172A]">{selectedIds.size}</strong> selected book copy
+              record(s)? Any parent bibliographic entries with no remaining copies will also be
+              cleaned up, and this action is recorded in the audit log.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-[#64748B]">
+            Selected Accessions:{" "}
+            <span className="font-mono font-medium text-[#0F172A]">
+              {items
+                .filter((i) => selectedIds.has(i.id))
+                .slice(0, 6)
+                .map((i) => i.accession_number)
+                .join(", ")}
+              {selectedIds.size > 6 ? ` +${selectedIds.size - 6} more` : ""}
+            </span>
+          </div>
+          <div className="flex justify-end gap-2 pt-2">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setBulkDeleteOpen(false)}
+              disabled={deleting}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              onClick={() => void handleConfirmDeleteSelected()}
+              disabled={deleting}
+            >
+              {deleting && <Loader2 className="h-4 w-4 animate-spin" />}
+              <span>Confirm Delete Selected ({selectedIds.size})</span>
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* Clear & Delete All Books Confirmation Dialog */}
+      <Dialog open={deleteAllOpen} onOpenChange={(o) => !o && !deleting && setDeleteAllOpen(false)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-[#DC2626]">
+              <AlertTriangle className="h-5 w-5" />
+              <span>Clear &amp; Delete All Library Books</span>
+            </DialogTitle>
+            <DialogDescription>
+              This will permanently remove all{" "}
+              <strong className="text-[#0F172A]">{total.toLocaleString()}</strong> physical book
+              copies and catalogue records from your library database. Export an Excel backup first if
+              needed.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-3 py-1">
+            <label className="flex items-center gap-2 text-xs text-[#0F172A] cursor-pointer">
+              <Checkbox
+                checked={clearCacheOnDeleteAll}
+                onCheckedChange={(v) => setClearCacheOnDeleteAll(Boolean(v))}
+              />
+              <span>Also clear cached ISBN lookup entries</span>
+            </label>
+            <label className="flex items-center gap-2 text-xs text-[#0F172A] cursor-pointer">
+              <Checkbox
+                checked={clearHistoryOnDeleteAll}
+                onCheckedChange={(v) => setClearHistoryOnDeleteAll(Boolean(v))}
+              />
+              <span>Also clear scan history logs (requires admin/service permissions)</span>
+            </label>
+            <div className="space-y-1.5 pt-1">
+              <p className="text-xs font-medium text-[#0F172A]">
+                Type <span className="font-mono font-bold text-[#DC2626]">DELETE ALL</span> to
+                confirm:
+              </p>
+              <Input
+                value={deleteAllConfirmText}
+                onChange={(e) => setDeleteAllConfirmText(e.target.value)}
+                placeholder="Type DELETE ALL"
+                aria-label="Type DELETE ALL to confirm"
+                disabled={deleting}
+              />
+            </div>
+          </div>
+
+          <div className="flex justify-end gap-2 pt-2">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setDeleteAllOpen(false)}
+              disabled={deleting}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              onClick={() => void handleConfirmDeleteAll()}
+              disabled={deleting || deleteAllConfirmText.trim().toUpperCase() !== "DELETE ALL"}
+            >
+              {deleting && <Loader2 className="h-4 w-4 animate-spin" />}
+              <span>Delete All Books</span>
             </Button>
           </div>
         </DialogContent>
