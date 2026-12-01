@@ -16,7 +16,7 @@ import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { BookPhotoScanner } from "@/components/scanner/BookPhotoScanner";
+import { BookPhotoScanner, type PhotoSlotItem } from "@/components/scanner/BookPhotoScanner";
 import type {
   BarcodeFormat,
   LookupStatus,
@@ -88,6 +88,10 @@ export function BookNotFoundPanel({
   warnings = [],
   autoOpenPhotoFallback = false,
   requestedPhotoSlot = null,
+  hideInlinePhotoScanner = false,
+  photos,
+  onPhotosChange,
+  onFocusPhotoScanner,
   onRetrySearch,
   onSelectResult,
   onApplyOcrExtraction,
@@ -104,6 +108,10 @@ export function BookNotFoundPanel({
   warnings?: string[];
   autoOpenPhotoFallback?: boolean;
   requestedPhotoSlot?: OcrPageType | null;
+  hideInlinePhotoScanner?: boolean;
+  photos?: PhotoSlotItem[];
+  onPhotosChange?: React.Dispatch<React.SetStateAction<PhotoSlotItem[]>>;
+  onFocusPhotoScanner?: (mode: "camera" | "upload") => void;
   onRetrySearch: () => void;
   onSelectResult: (metadata: NormalizedBookMetadata, linkMapping: boolean) => void;
   onApplyOcrExtraction: (extraction: OcrExtractionResult) => void;
@@ -231,7 +239,13 @@ export function BookNotFoundPanel({
             type="button"
             size="sm"
             variant={photoScannerMode === "camera" ? "default" : "outline"}
-            onClick={() => setPhotoScannerMode("camera")}
+            onClick={() => {
+              if (hideInlinePhotoScanner && onFocusPhotoScanner) {
+                onFocusPhotoScanner("camera");
+              } else {
+                setPhotoScannerMode("camera");
+              }
+            }}
           >
             <Camera className="h-3.5 w-3.5" />
             <span>Scan Book Photos</span>
@@ -240,7 +254,13 @@ export function BookNotFoundPanel({
             type="button"
             size="sm"
             variant={photoScannerMode === "upload" ? "default" : "outline"}
-            onClick={() => setPhotoScannerMode("upload")}
+            onClick={() => {
+              if (hideInlinePhotoScanner && onFocusPhotoScanner) {
+                onFocusPhotoScanner("upload");
+              } else {
+                setPhotoScannerMode("upload");
+              }
+            }}
           >
             <Upload className="h-3.5 w-3.5" />
             <span>Upload Book Images</span>
@@ -288,11 +308,13 @@ export function BookNotFoundPanel({
       )}
 
       {/* AI Book Photo Scanner (Tesseract.js + Multimodal Vision + Automatic Secondary Search) */}
-      {photoScannerMode !== "closed" && (
+      {photoScannerMode !== "closed" && !hideInlinePhotoScanner && (
         <BookPhotoScanner
           initialCaptureMode={photoScannerMode}
           showFallbackNotice={true}
           requestedSlot={requestedPhotoSlot}
+          photos={photos}
+          onPhotosChange={onPhotosChange}
           onApplyExtraction={onApplyOcrExtraction}
           onSelectOnlineCandidate={onSelectOnlineCandidate}
           onSearchWithExtracted={(q, t) => {

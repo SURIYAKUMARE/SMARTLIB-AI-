@@ -26,13 +26,15 @@ import {
   parseOcrBookPages,
   type OcrPageInput,
 } from "@/services/ocrService";
+import { inspectScannedBarcode } from "@/services/isbnValidator";
 import type {
   OcrExtractionResult,
   OcrPageType,
+  ProviderStatus,
   SecondarySearchCandidate,
 } from "@/types";
 
-interface PhotoSlotItem {
+export interface PhotoSlotItem {
   id: string;
   file: File;
   pageType: OcrPageType;
@@ -46,6 +48,43 @@ interface PhotoSlotItem {
   isLowResolution: boolean;
   qualityWarnings: string[];
   compressedKb: number;
+}
+
+type PhotoStepState = "waiting" | "active" | "done" | "skipped" | "error";
+
+interface PhotoStepStatus {
+  key: string;
+  label: string;
+  state: PhotoStepState;
+  detail?: string;
+}
+
+async function decodeBarcodeFromBackCoverUrl(
+  imageUrl: string
+): Promise<{ rawBarcode: string; isbn13: string | null; isbn10: string | null } | null> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const { BrowserMultiFormatReader } = await import("@zxing/browser");
+    const reader = new BrowserMultiFormatReader();
+    const res = await Promise.race([
+      reader.decodeFromImageUrl(imageUrl),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), 2000);
+      }),
+    ]);
+    const raw = res?.getText()?.trim();
+    if (!raw) return null;
+    const inspected = inspectScannedBarcode(raw);
+    return {
+      rawBarcode: inspected.rawBarcode,
+      isbn13: inspected.isbn13,
+      isbn10: inspected.isbn10,
+    };
+  } catch {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 interface CoreCardMeta {
@@ -109,6 +148,10 @@ export function BookPhotoScanner({
   initialCaptureMode,
   showFallbackNotice = true,
   requestedSlot,
+  photos: controlledPhotos,
+  onPhotosChange,
+  autoAnalyzeOnCovers = true,
+  onBarcodeDetectedOnBackCover,
   onApplyExtraction,
   onSearchWithExtracted,
   onSelectOnlineCandidate,
@@ -116,6 +159,10 @@ export function BookPhotoScanner({
   initialCaptureMode?: "camera" | "upload";
   showFallbackNotice?: boolean;
   requestedSlot?: OcrPageType | null;
+  photos?: PhotoSlotItem[];
+  onPhotosChange?: React.Dispatch<React.SetStateAction<PhotoSlotItem[]>>;
+  autoAnalyzeOnCovers?: boolean;
+  onBarcodeDetectedOnBackCover?: (rawBarcode: string) => void;
   onApplyExtraction: (result: OcrExtractionResult) => void;
   onSearchWithExtracted: (query: string, type: "title" | "author" | "isbn") => void;
   onSelectOnlineCandidate?: (
@@ -123,7 +170,9 @@ export function BookPhotoScanner({
     extraction: OcrExtractionResult | null
   ) => void;
 }) {
-  const [photos, setPhotos] = React.useState<PhotoSlotItem[]>([]);
+  const [internalPhotos, setInternalPhotos] = React.useState<PhotoSlotItem[]>([]);
+  const photos = controlledPhotos ?? internalPhotos;
+  const setPhotos = onPhotosChange ?? setInternalPhotos;
   const [extraPageType, setExtraPageType] = React.useState<OcrPageType>("last_page");
   const [ocrLanguage, setOcrLanguage] = React.useState<string>("eng");
   const [croppingId, setCroppingId] = React.useState<string | null>(null);
@@ -146,6 +195,8 @@ export function BookPhotoScanner({
   const videoRef = React.useRef<HTMLVideoElement | null>(null);
   const streamRef = React.useRef<MediaStream | null>(null);
   const fileInputsRef = React.useRef<Record<string, HTMLInputElement | null>>({});
+  const analysisAbortRef = React.useRef<AbortController | null>(null);
+  const lastAutoSignatureRef = React.useRef<string | null>(null);
 
   // OCR & Secondary Search State
   const [processingOcr, setProcessingOcr] = React.useState(false);
@@ -153,6 +204,7 @@ export function BookPhotoScanner({
   const [ocrStatusLabel, setOcrStatusLabel] = React.useState("");
   const [analyzingAndSearching, setAnalyzingAndSearching] = React.useState(false);
   const [extraction, setExtraction] = React.useState<OcrExtractionResult | null>(null);
+  const [detectedBackBarcode, setDetectedBackBarcode] = React.useState<string | null>(null);
   const [uncertainFields, setUncertainFields] = React.useState<string[]>([]);
   const [editableText, setEditableText] = React.useState("");
   const [visionLoading, setVisionLoading] = React.useState(false);
@@ -162,6 +214,29 @@ export function BookPhotoScanner({
   const [secondaryLoading, setSecondaryLoading] = React.useState(false);
   const [secondaryError, setSecondaryError] = React.useState<string | null>(null);
   const [error, setError] = React.useState<string | null>(null);
+  const [runtimeSteps, setRuntimeSteps] = React.useState<{
+    ocr: PhotoStepState;
+    vision: PhotoStepState;
+    google: PhotoStepState;
+    gemini: PhotoStepState;
+    openai: PhotoStepState;
+    missingInfo: PhotoStepState;
+    editionVerify: PhotoStepState;
+    autoFill: PhotoStepState;
+    ready: PhotoStepState;
+    editionDetail?: string;
+    visionDetail?: string;
+  }>({
+    ocr: "waiting",
+    vision: "waiting",
+    google: "waiting",
+    gemini: "waiting",
+    openai: "waiting",
+    missingInfo: "waiting",
+    editionVerify: "waiting",
+    autoFill: "waiting",
+    ready: "waiting",
+  });
 
   const stopCameraStream = React.useCallback(() => {
     if (streamRef.current) {
@@ -170,11 +245,17 @@ export function BookPhotoScanner({
       }
       streamRef.current = null;
     }
+    if (videoRef.current && videoRef.current.srcObject) {
+      const s = videoRef.current.srcObject as MediaStream;
+      s.getTracks().forEach((t) => t.stop());
+      videoRef.current.srcObject = null;
+    }
   }, []);
 
   React.useEffect(() => {
     return () => {
       stopCameraStream();
+      analysisAbortRef.current?.abort();
     };
   }, [stopCameraStream]);
 
@@ -313,22 +394,46 @@ export function BookPhotoScanner({
   };
 
   const removePhoto = (id: string) => {
+    lastAutoSignatureRef.current = null;
     setPhotos((prev) => prev.filter((p) => p.id !== id));
     if (croppingId === id) setCroppingId(null);
   };
 
-  const runSecondaryOnlineSearch = async (ext: OcrExtractionResult) => {
+  const runSecondaryOnlineSearch = async (
+    ext: OcrExtractionResult,
+    signal?: AbortSignal
+  ): Promise<SecondarySearchCandidate[]> => {
     const hasQueryableData = Boolean(
       ext.title?.value || ext.isbn13?.value || ext.authors.length > 0
     );
-    if (!hasQueryableData) return;
+    if (!hasQueryableData) {
+      setRuntimeSteps((s) => ({
+        ...s,
+        google: "skipped",
+        gemini: "skipped",
+        openai: "skipped",
+        missingInfo: "skipped",
+        editionVerify: "skipped",
+      }));
+      return [];
+    }
 
     setSecondaryLoading(true);
     setSecondaryError(null);
+    setRuntimeSteps((s) => ({
+      ...s,
+      google: "active",
+      gemini: "active",
+      openai: "active",
+      missingInfo: "active",
+      editionVerify: "active",
+    }));
+
     try {
       const res = await fetch("/api/books/search", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal,
         body: JSON.stringify({
           mode: "secondary_photo",
           captured: {
@@ -344,36 +449,111 @@ export function BookPhotoScanner({
       const body = (await res.json().catch(() => ({}))) as {
         queriesExecuted?: string[];
         candidates?: SecondarySearchCandidate[];
+        providerStatuses?: ProviderStatus[];
         error?: string;
       };
       if (!res.ok) {
         setSecondaryError(body.error ?? `Secondary search failed (HTTP ${res.status}).`);
-        return;
+        setRuntimeSteps((s) => ({
+          ...s,
+          google: "error",
+          gemini: "error",
+          openai: "error",
+          missingInfo: "error",
+          editionVerify: "error",
+        }));
+        return [];
       }
+
+      const cands = body.candidates ?? [];
       setSecondaryQueries(body.queriesExecuted ?? []);
-      setOnlineMatches(body.candidates ?? []);
-    } catch {
+      setOnlineMatches(cands);
+
+      const pMap = new Map((body.providerStatuses ?? []).map((p) => [p.provider, p.status]));
+      const mapState = (p: ProviderStatus["status"] | undefined): PhotoStepState =>
+        p === "found"
+          ? "done"
+          : p === "auth_error" || p === "quota_exceeded" || p === "network_error" || p === "server_error"
+            ? "error"
+            : p === "not_found"
+              ? "done"
+              : "skipped";
+
+      const top = cands[0];
+      setRuntimeSteps((s) => ({
+        ...s,
+        google:
+          mapState(pMap.get("google_books")) === "skipped"
+            ? mapState(pMap.get("google_search"))
+            : mapState(pMap.get("google_books")),
+        gemini: mapState(pMap.get("gemini_research")),
+        openai: mapState(pMap.get("openai_research")),
+        missingInfo: cands.length > 0 ? "done" : "skipped",
+        editionVerify: top ? "done" : "skipped",
+        editionDetail: top ? top.verdict.replace(/_/g, " ") : "No online edition match",
+      }));
+
+      return cands;
+    } catch (err) {
+      if ((err as Error)?.name === "AbortError") return [];
       setSecondaryError("Network error running automatic secondary online search.");
+      setRuntimeSteps((s) => ({
+        ...s,
+        google: "error",
+        gemini: "error",
+        openai: "error",
+        missingInfo: "error",
+        editionVerify: "error",
+      }));
+      return [];
     } finally {
       setSecondaryLoading(false);
     }
   };
 
-  const runFullPhotoAnalysisAndSearch = async () => {
+  const runFullPhotoAnalysisAndSearch = React.useCallback(async () => {
     if (photos.length === 0) return;
+    analysisAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    analysisAbortRef.current = ctrl;
+
     setError(null);
     setVisionNotice(null);
     setSecondaryError(null);
     setOnlineMatches([]);
+    setDetectedBackBarcode(null);
     setAnalyzingAndSearching(true);
     setProcessingOcr(true);
     setOcrProgress(0);
-    setOcrStatusLabel("Initializing free Tesseract OCR engine...");
+    setOcrStatusLabel("Initializing free Tesseract OCR & back-cover barcode scanner...");
+    setRuntimeSteps({
+      ocr: "active",
+      vision: "waiting",
+      google: "waiting",
+      gemini: "waiting",
+      openai: "waiting",
+      missingInfo: "waiting",
+      editionVerify: "waiting",
+      autoFill: "waiting",
+      ready: "waiting",
+    });
 
     let worker: Awaited<ReturnType<(typeof import("tesseract.js"))["createWorker"]>> | null =
       null;
 
     try {
+      // Check Back Cover photos for readable barcodes first
+      const backCoverPhoto = photos.find((p) => p.pageType === "back_cover");
+      const decodedBarcode = backCoverPhoto
+        ? await decodeBarcodeFromBackCoverUrl(backCoverPhoto.previewDataUrl)
+        : null;
+      if (ctrl.signal.aborted) return;
+
+      if (decodedBarcode?.rawBarcode) {
+        setDetectedBackBarcode(decodedBarcode.rawBarcode);
+        onBarcodeDetectedOnBackCover?.(decodedBarcode.rawBarcode);
+      }
+
       const { createWorker } = await import("tesseract.js");
       worker = await createWorker(ocrLanguage, 1, {
         logger: (m) => {
@@ -388,6 +568,7 @@ export function BookPhotoScanner({
 
       const pageInputs: OcrPageInput[] = [];
       for (let i = 0; i < photos.length; i++) {
+        if (ctrl.signal.aborted) return;
         const photo = photos[i];
         setOcrStatusLabel(
           `Extracting text ${i + 1} of ${photos.length} (${photo.pageType.replace("_", " ")})...`
@@ -400,19 +581,32 @@ export function BookPhotoScanner({
           rotationApplied: photo.rotation,
         });
       }
+      if (ctrl.signal.aborted) return;
 
       const summary = extractStructuredOcrSummary(pageInputs);
       let finalExtraction = summary.structuredFields;
+      if (!finalExtraction.isbn13?.value && decodedBarcode?.isbn13) {
+        finalExtraction = {
+          ...finalExtraction,
+          isbn13: { value: decodedBarcode.isbn13, confidence: "high", sourcePage: "back_cover" },
+          isbn10: decodedBarcode.isbn10
+            ? { value: decodedBarcode.isbn10, confidence: "high", sourcePage: "back_cover" }
+            : finalExtraction.isbn10,
+        };
+      }
+
       setUncertainFields(summary.uncertainFields);
       setExtraction(finalExtraction);
       setEditableText(finalExtraction.combinedText);
+      setRuntimeSteps((s) => ({ ...s, ocr: "done", vision: "active" }));
 
-      // Optional server-side multimodal vision enhancement (auto-skips if unconfigured)
+      // Optional server-side multimodal vision enhancement (Gemini Vision / OpenAI Vision)
       try {
         setVisionLoading(true);
         const visionRes = await fetch("/api/books/analyze-images", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
+          signal: ctrl.signal,
           body: JSON.stringify({
             images: photos.slice(0, 6).map((p) => ({
               pageType: p.pageType,
@@ -506,26 +700,56 @@ export function BookPhotoScanner({
             suggestedAuthorQuery: ext.authors?.[0] ?? finalExtraction.suggestedAuthorQuery,
           };
           setExtraction(finalExtraction);
-          setVisionNotice(
-            `Enhanced with ${ext.engine === "openai_vision" ? "OpenAI Vision" : "Gemini Vision"}.`
-          );
-        } else if (vBody.warnings?.length) {
-          setVisionNotice(vBody.warnings[0]);
+          const engLabel = ext.engine === "openai_vision" ? "OpenAI Vision" : "Gemini Vision";
+          setVisionNotice(`Enhanced with ${engLabel}.`);
+          setRuntimeSteps((s) => ({ ...s, vision: "done", visionDetail: engLabel }));
+        } else {
+          if (vBody.warnings?.length) setVisionNotice(vBody.warnings[0]);
+          setRuntimeSteps((s) => ({
+            ...s,
+            vision: "skipped",
+            visionDetail: vBody.warnings?.[0] ?? "Free Tesseract OCR used",
+          }));
         }
-      } catch {
+      } catch (err) {
+        if ((err as Error)?.name === "AbortError") return;
         setVisionNotice("Cloud Vision unavailable; free Tesseract OCR results retained.");
+        setRuntimeSteps((s) => ({ ...s, vision: "skipped", visionDetail: "Cloud vision skipped" }));
       } finally {
         setVisionLoading(false);
       }
 
-      // Mandatory Section 4: Automatic Secondary Web Search after photo extraction
-      await runSecondaryOnlineSearch(finalExtraction);
+      if (ctrl.signal.aborted) return;
+
+      // Mandatory Automatic Secondary Internet Research after photo extraction
+      const cands = await runSecondaryOnlineSearch(finalExtraction, ctrl.signal);
+      if (ctrl.signal.aborted) return;
+
+      // Automatically populate the 24-column form once verified match or extracted info exists
+      const bestMatch = cands.find(
+        (c) => c.verdict === "exact_edition_match" || c.verdict === "partial_match"
+      );
+      if (bestMatch && onSelectOnlineCandidate) {
+        setRuntimeSteps((s) => ({ ...s, autoFill: "active" }));
+        onSelectOnlineCandidate(bestMatch, finalExtraction);
+        setRuntimeSteps((s) => ({ ...s, autoFill: "done", ready: "done" }));
+      } else if (
+        finalExtraction.title?.value ||
+        finalExtraction.authors.length > 0 ||
+        finalExtraction.isbn13?.value
+      ) {
+        setRuntimeSteps((s) => ({ ...s, autoFill: "active" }));
+        onApplyExtraction(finalExtraction);
+        setRuntimeSteps((s) => ({ ...s, autoFill: "done", ready: "done" }));
+      }
     } catch (err) {
+      if ((err as Error)?.name === "AbortError") return;
       setError(
         err instanceof Error
           ? `OCR failed: ${err.message}`
           : "OCR extraction failed. Ensure images are clear and legible."
       );
+      setRuntimeSteps((s) => ({ ...s, ocr: "error" }));
     } finally {
       if (worker) {
         await worker.terminate().catch(() => {});
@@ -533,7 +757,18 @@ export function BookPhotoScanner({
       setProcessingOcr(false);
       setAnalyzingAndSearching(false);
     }
-  };
+  }, [ocrLanguage, onApplyExtraction, onBarcodeDetectedOnBackCover, onSelectOnlineCandidate, photos]);
+
+  // Automatically start AI Book Identification once both Front Cover and Back Cover exist
+  const frontCoverId = photos.find((p) => p.pageType === "front_cover")?.id ?? "";
+  const backCoverId = photos.find((p) => p.pageType === "back_cover")?.id ?? "";
+  React.useEffect(() => {
+    if (!autoAnalyzeOnCovers || !frontCoverId || !backCoverId || analyzingAndSearching) return;
+    const sig = `${frontCoverId}::${backCoverId}`;
+    if (lastAutoSignatureRef.current === sig) return;
+    lastAutoSignatureRef.current = sig;
+    void runFullPhotoAnalysisAndSearch();
+  }, [autoAnalyzeOnCovers, frontCoverId, backCoverId, analyzingAndSearching, runFullPhotoAnalysisAndSearch]);
 
   const handleReparseAndResearch = async () => {
     const fallbackPage: OcrPageInput = {
@@ -807,7 +1042,13 @@ export function BookPhotoScanner({
                       onClick={() => void startLiveCamera(card.pageType)}
                     >
                       <Camera className="h-3.5 w-3.5" />
-                      <span>Camera</span>
+                      <span>
+                        {card.pageType === "front_cover"
+                          ? "Capture Front Cover"
+                          : card.pageType === "back_cover"
+                            ? "Capture Back Cover"
+                            : "Camera"}
+                      </span>
                     </Button>
                     <Button
                       type="button"
@@ -817,7 +1058,13 @@ export function BookPhotoScanner({
                       onClick={() => fileInputsRef.current[card.pageType]?.click()}
                     >
                       <Upload className="h-3.5 w-3.5" />
-                      <span>Upload</span>
+                      <span>
+                        {card.pageType === "front_cover"
+                          ? "Upload Front Cover"
+                          : card.pageType === "back_cover"
+                            ? "Upload Back Cover"
+                            : "Upload"}
+                      </span>
                     </Button>
                   </div>
                 </div>
@@ -962,7 +1209,7 @@ export function BookPhotoScanner({
             <span>
               {analyzingAndSearching
                 ? "Analyzing & Searching Online..."
-                : `Extract Info & Search Online (${photos.length})`}
+                : `Analyze Photos & Find Book Details (${photos.length})`}
             </span>
           </Button>
           {!hasFrontCover && (
@@ -970,6 +1217,90 @@ export function BookPhotoScanner({
               Tip: Add the Front Cover photo for strongest edition identification.
             </span>
           )}
+          {detectedBackBarcode && (
+            <Badge variant="info" className="font-mono text-[11px]">
+              Back Cover Barcode: {detectedBackBarcode}
+            </Badge>
+          )}
+        </div>
+      )}
+
+      {/* Real-Time AI Photo Processing Status Checklist (Section 9) */}
+      {(photos.length > 0 || analyzingAndSearching || extraction) && (
+        <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2">
+          <p className="text-xs font-semibold text-[#0F172A]">
+            Real-Time AI Book Identification Status
+          </p>
+          <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3 text-[11px]">
+            {(
+              [
+                {
+                  key: "front",
+                  label: "Front Cover Captured",
+                  state: photos.some((p) => p.pageType === "front_cover") ? "done" : "waiting",
+                },
+                {
+                  key: "back",
+                  label: "Back Cover Captured",
+                  state: photos.some((p) => p.pageType === "back_cover") ? "done" : "waiting",
+                },
+                { key: "ocr", label: "Extracting Book Text", state: runtimeSteps.ocr },
+                {
+                  key: "vision",
+                  label: "Analyzing Book Images",
+                  state: runtimeSteps.vision,
+                  detail: runtimeSteps.visionDetail,
+                },
+                { key: "google", label: "Searching Google", state: runtimeSteps.google },
+                { key: "gemini", label: "Searching Gemini", state: runtimeSteps.gemini },
+                { key: "openai", label: "Searching OpenAI", state: runtimeSteps.openai },
+                {
+                  key: "missing",
+                  label: "Finding Missing Information",
+                  state: runtimeSteps.missingInfo,
+                },
+                {
+                  key: "verify",
+                  label: "Verifying Book Edition",
+                  state: runtimeSteps.editionVerify,
+                  detail: runtimeSteps.editionDetail,
+                },
+                { key: "fill", label: "Auto-filling Book Details", state: runtimeSteps.autoFill },
+                { key: "ready", label: "Ready for Verification", state: runtimeSteps.ready },
+              ] satisfies PhotoStepStatus[]
+            ).map((step) => (
+              <div
+                key={step.key}
+                className="flex items-center justify-between gap-2 rounded-md border border-slate-200 bg-white px-2.5 py-1.5"
+              >
+                <span className="font-medium text-[#0F172A] truncate" title={step.detail}>
+                  {step.label}
+                </span>
+                <Badge
+                  variant={
+                    step.state === "done"
+                      ? "success"
+                      : step.state === "active"
+                        ? "info"
+                        : step.state === "error"
+                          ? "error"
+                          : "secondary"
+                  }
+                  className="text-[10px] px-1.5 py-0 shrink-0"
+                >
+                  {step.state === "done"
+                    ? "Done"
+                    : step.state === "active"
+                      ? "Running"
+                      : step.state === "error"
+                        ? "Error"
+                        : step.state === "skipped"
+                          ? "Skipped"
+                          : "Waiting"}
+                </Badge>
+              </div>
+            ))}
+          </div>
         </div>
       )}
 

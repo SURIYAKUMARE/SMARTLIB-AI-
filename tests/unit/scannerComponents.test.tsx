@@ -1,11 +1,39 @@
 import React from "react";
 import { describe, expect, it, vi } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { HardwareScanner } from "@/components/scanner/HardwareScanner";
 import { ManualScanner } from "@/components/scanner/ManualScanner";
+import { CameraScanner, type CameraScanMode } from "@/components/scanner/CameraScanner";
+import { BookPhotoScanner, type PhotoSlotItem } from "@/components/scanner/BookPhotoScanner";
 import { BookDetailsForm } from "@/components/books/BookDetailsForm";
 import { createEmptyExcelBookEntry } from "@/lib/excel/constants";
 import { DEFAULT_LIBRARY_SETTINGS } from "@/hooks/useSettings";
+
+vi.mock("tesseract.js", () => ({
+  createWorker: vi.fn(async () => ({
+    recognize: vi.fn(async () => ({
+      data: {
+        text: "Effective Java\nBy Joshua Bloch\nISBN 9780134685991",
+        confidence: 92,
+      },
+    })),
+    terminate: vi.fn(async () => {}),
+  })),
+}));
+
+vi.mock("@zxing/browser", () => ({
+  BrowserMultiFormatReader: class {
+    static async listVideoInputDevices() {
+      return [];
+    }
+    async decodeFromImageUrl() {
+      return { getText: () => "9780134685991" };
+    }
+    async decodeFromVideoDevice() {
+      return { stop: () => {} };
+    }
+  },
+}));
 
 describe("Scanner & BookDetailsForm Components", () => {
   it("HardwareScanner captures HID keyboard-wedge barcodes with Enter suffix and preserves leading zeros", () => {
@@ -139,5 +167,164 @@ describe("Scanner & BookDetailsForm Components", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /Save and Scan Next/i }));
     expect(onSaveAndNext).toHaveBeenCalledTimes(1);
+  });
+
+  it("CameraScanner renders dual-position Barcode Scan / AI Book Scan toggle (default LEFT) and enforces accession lock in both modes", () => {
+    const onModeChange = vi.fn();
+    const onCleanup = vi.fn();
+
+    function DualHarness({ locked }: { locked: boolean }) {
+      const [mode, setMode] = React.useState<CameraScanMode>("barcode");
+      return (
+        <CameraScanner
+          disabled={locked}
+          cameraScanMode={mode}
+          onModeSwitchCleanup={onCleanup}
+          onCameraScanModeChange={(next) => {
+            onModeChange(next);
+            setMode(next);
+          }}
+          aiBookPanel={<div>AI Cover Capture Surface</div>}
+          onDetected={vi.fn()}
+        />
+      );
+    }
+
+    const { rerender } = render(<DualHarness locked={true} />);
+
+    const leftRadio = screen.getByRole("radio", { name: /Barcode Scan/i });
+    const rightRadio = screen.getByRole("radio", { name: /AI Book Scan/i });
+    expect(leftRadio).toHaveAttribute("aria-checked", "true");
+    expect(rightRadio).toHaveAttribute("aria-checked", "false");
+    expect(screen.getByRole("button", { name: /Start Camera/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Upload Barcode Image/i })).toBeDisabled();
+
+    // Switch right while locked -> shows Accession Number lock notice for AI Book Scan too
+    fireEvent.click(rightRadio);
+    expect(onModeChange).toHaveBeenCalledWith("ai_book");
+    expect(onCleanup).toHaveBeenCalledWith("ai_book");
+    expect(
+      screen.getByText(/Enter & confirm Accession Number first to unlock AI Book Scan/i)
+    ).toBeInTheDocument();
+
+    // Unlock Accession -> displays AI cover capture surface
+    rerender(<DualHarness locked={false} />);
+    expect(screen.getByText("AI Cover Capture Surface")).toBeInTheDocument();
+
+    // Switch back left -> restores Barcode Scan controls
+    fireEvent.click(leftRadio);
+    expect(onModeChange).toHaveBeenCalledWith("barcode");
+    expect(screen.getByRole("button", { name: /Start Camera/i })).toBeEnabled();
+  });
+
+  it("BookPhotoScanner renders Front/Back Cover capture actions and auto-triggers AI analysis + search when both covers exist", async () => {
+    const mockFetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/api/books/analyze-images")) {
+        return new Response(
+          JSON.stringify({ configured: false, extracted: null, warnings: ["Free OCR used"] }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("/api/books/search")) {
+        return new Response(
+          JSON.stringify({
+            queriesExecuted: ["9780134685991", "Effective Java"],
+            providerStatuses: [
+              { provider: "google_books", label: "Google Books", status: "found" },
+              { provider: "gemini_research", label: "Gemini", status: "skipped" },
+              { provider: "openai_research", label: "OpenAI", status: "skipped" },
+            ],
+            candidates: [
+              {
+                verdict: "exact_edition_match",
+                matchReasons: ["Exact ISBN match"],
+                mismatchReasons: [],
+                sourceUrl: "https://books.google.com/books?vid=ISBN9780134685991",
+                metadata: {
+                  isbn_13: "9780134685991",
+                  isbn_10: "0134685997",
+                  title: "Effective Java",
+                  subtitle: null,
+                  authors: ["Joshua Bloch"],
+                  page_count: 416,
+                  edition: "3rd Edition",
+                  volume: null,
+                  publisher_name: "Addison-Wesley",
+                  publisher_year: "2018",
+                  publisher_place: "Boston",
+                  subjects: ["Java"],
+                  keywords: ["Java"],
+                  description: null,
+                  language: "en",
+                  cover_url: null,
+                  metadata_source: "google_books",
+                  field_sources: { title: "google_books" },
+                  conflicts: [],
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    const onSelectCand = vi.fn();
+    const fakeBlob = new Blob(["fake"], { type: "image/jpeg" });
+    const fakeFile = new File([fakeBlob], "cover.jpg", { type: "image/jpeg" });
+    const makeSlot = (pageType: "front_cover" | "back_cover"): PhotoSlotItem => ({
+      id: `${pageType}-1`,
+      file: fakeFile,
+      pageType,
+      rotation: 0,
+      previewDataUrl: "data:image/jpeg;base64,/9j/4AAQSkZJRg==",
+      ocrBlob: fakeBlob,
+      base64Jpeg: "data:image/jpeg;base64,/9j/4AAQSkZJRg==",
+      sharpnessScore: 140,
+      isBlurry: false,
+      isLowResolution: false,
+      qualityWarnings: [],
+      compressedKb: 12,
+    });
+
+    const { rerender } = render(
+      <BookPhotoScanner
+        photos={[]}
+        onPhotosChange={vi.fn()}
+        onApplyExtraction={vi.fn()}
+        onSearchWithExtracted={vi.fn()}
+        onSelectOnlineCandidate={onSelectCand}
+      />
+    );
+
+    expect(screen.getByRole("button", { name: /Capture Front Cover/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Upload Front Cover/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Capture Back Cover/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Upload Back Cover/i })).toBeInTheDocument();
+
+    rerender(
+      <BookPhotoScanner
+        photos={[makeSlot("front_cover"), makeSlot("back_cover")]}
+        onPhotosChange={vi.fn()}
+        onApplyExtraction={vi.fn()}
+        onSearchWithExtracted={vi.fn()}
+        onSelectOnlineCandidate={onSelectCand}
+      />
+    );
+
+    await waitFor(() => {
+      expect(onSelectCand).toHaveBeenCalledTimes(1);
+    });
+    expect(
+      screen.getByRole("button", { name: /Analyze Photos & Find Book Details/i })
+    ).toBeInTheDocument();
+    expect(screen.getByText("Front Cover Captured")).toBeInTheDocument();
+    expect(screen.getByText("Back Cover Captured")).toBeInTheDocument();
+    expect(screen.getByText("Auto-filling Book Details")).toBeInTheDocument();
+    expect(mockFetch.mock.calls.some((c) => String(c[0]).includes("/api/books/search"))).toBe(true);
+
+    mockFetch.mockRestore();
   });
 });

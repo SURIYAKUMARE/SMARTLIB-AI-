@@ -123,6 +123,27 @@ test.describe("SmartLib AI UI & Responsive Verification", () => {
     await accInput.fill("000125");
     await expect(hwInput).toBeEnabled({ timeout: 5000 });
 
+    // Dual Camera Mode Toggle check (LEFT Barcode Scan default -> RIGHT AI Book Scan -> Back)
+    await page.getByRole("button", { name: /Phone Camera/i }).click();
+    const barcodeRadio = page.getByRole("radio", { name: /Barcode Scan/i });
+    const aiBookRadio = page.getByRole("radio", { name: /AI Book Scan/i });
+    await expect(barcodeRadio).toHaveAttribute("aria-checked", "true");
+    await expect(aiBookRadio).toHaveAttribute("aria-checked", "false");
+    await expect(page.getByRole("button", { name: /Start Camera/i })).toBeVisible();
+    await expect(page.getByRole("button", { name: /Upload Barcode Image/i })).toBeVisible();
+
+    await aiBookRadio.click();
+    await expect(aiBookRadio).toHaveAttribute("aria-checked", "true");
+    await expect(page.getByRole("button", { name: /Capture Front Cover/i })).toBeVisible();
+    await expect(page.getByRole("button", { name: /Upload Front Cover/i })).toBeVisible();
+    await expect(page.getByRole("button", { name: /Capture Back Cover/i })).toBeVisible();
+    await expect(page.getByRole("button", { name: /Upload Back Cover/i })).toBeVisible();
+    await expect(accInput).toHaveValue("000125");
+
+    await barcodeRadio.click();
+    await expect(barcodeRadio).toHaveAttribute("aria-checked", "true");
+    await expect(page.getByRole("button", { name: /Start Camera/i })).toBeVisible();
+
     await page.getByRole("button", { name: /Manual Entry/i }).click();
     await expect(accInput).toHaveValue("000125");
 
@@ -252,7 +273,11 @@ test.describe("SmartLib AI UI & Responsive Verification", () => {
     await expect(page.getByLabel(/#1\s*Accession Number/i)).toHaveValue("000999");
     await expect(page.getByLabel(/#13\s*ISBN 13/i)).toHaveValue("9780134685990");
 
-    // Automatic Book Photo Scanner activates showing cover cards without horizontal overflow
+    // Automatic fallback switches Dual Mode Toggle RIGHT -> AI Book Scan without horizontal overflow
+    await expect(page.getByRole("radio", { name: /AI Book Scan/i })).toHaveAttribute(
+      "aria-checked",
+      "true"
+    );
     await expect(
       page.getByRole("heading", { name: /AI Book Photo Scanner/i })
     ).toBeVisible();

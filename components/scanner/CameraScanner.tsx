@@ -10,6 +10,9 @@ import {
   AlertCircle,
   CheckCircle2,
   SwitchCamera,
+  Barcode,
+  Sparkles,
+  Lock,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Select } from "@/components/ui/select";
@@ -18,6 +21,8 @@ import { triggerScanFeedback } from "@/lib/barcode/soundAndHaptics";
 import { mapZxingFormatName } from "@/services/barcodeValidator";
 import type { BarcodeFormat } from "@/types";
 import type { IScannerControls } from "@zxing/browser";
+
+export type CameraScanMode = "barcode" | "ai_book";
 
 export interface CameraScanResult {
   rawBarcode: string;
@@ -30,12 +35,20 @@ export function CameraScanner({
   autoStart = false,
   soundEnabled = true,
   vibrationEnabled = true,
+  cameraScanMode = "barcode",
+  onCameraScanModeChange,
+  onModeSwitchCleanup,
+  aiBookPanel,
   onDetected,
 }: {
   disabled?: boolean;
   autoStart?: boolean;
   soundEnabled?: boolean;
   vibrationEnabled?: boolean;
+  cameraScanMode?: CameraScanMode;
+  onCameraScanModeChange?: (mode: CameraScanMode) => void;
+  onModeSwitchCleanup?: (nextMode: CameraScanMode) => void;
+  aiBookPanel?: React.ReactNode;
   onDetected: (result: CameraScanResult) => void;
 }) {
   const videoRef = React.useRef<HTMLVideoElement | null>(null);
@@ -94,14 +107,22 @@ export function CameraScanner({
   }, [stopCamera]);
 
   React.useEffect(() => {
-    if (disabled && isScanning) {
+    if ((disabled || cameraScanMode === "ai_book") && isScanning) {
       stopCamera();
     }
-  }, [disabled, isScanning, stopCamera]);
+  }, [cameraScanMode, disabled, isScanning, stopCamera]);
+
+  const handleScanModeToggle = (nextMode: CameraScanMode) => {
+    if (nextMode === cameraScanMode) return;
+    stopCamera();
+    setCameraError(null);
+    onModeSwitchCleanup?.(nextMode);
+    onCameraScanModeChange?.(nextMode);
+  };
 
   const startCamera = React.useCallback(
     async (explicitDeviceId?: string) => {
-      if (disabled) return;
+      if (disabled || cameraScanMode !== "barcode") return;
       setCameraError(null);
 
       if (typeof window !== "undefined" && !window.isSecureContext) {
@@ -253,15 +274,23 @@ export function CameraScanner({
         }
       }
     },
-    [disabled, onDetected, selectedDeviceId, soundEnabled, stopCamera, vibrationEnabled]
+    [
+      cameraScanMode,
+      disabled,
+      onDetected,
+      selectedDeviceId,
+      soundEnabled,
+      stopCamera,
+      vibrationEnabled,
+    ]
   );
 
   React.useEffect(() => {
-    if (autoStart && !disabled && !isScanning && !lastScanned) {
+    if (autoStart && cameraScanMode === "barcode" && !disabled && !isScanning && !lastScanned) {
       void startCamera();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoStart, disabled]);
+  }, [autoStart, cameraScanMode, disabled]);
 
   const toggleTorch = async () => {
     const track = activeStreamRef.current?.getVideoTracks()[0];
@@ -324,152 +353,222 @@ export function CameraScanner({
 
   return (
     <div className="space-y-4">
-      {/* Controls Row */}
+      {/* Controls Row with Right-Aligned Sliding Two-Position Dual Mode Toggle */}
       <div className="flex flex-wrap items-center justify-between gap-2.5">
-        <div className="flex flex-wrap items-center gap-2">
-          {!isScanning ? (
-            <Button
-              type="button"
-              onClick={() => void startCamera()}
-              disabled={disabled}
-              className="h-11"
-            >
-              <Camera className="h-4 w-4" />
-              <span>{lastScanned ? "Rescan with Camera" : "Start Camera"}</span>
-            </Button>
-          ) : (
-            <Button
-              type="button"
-              variant="destructive"
-              onClick={stopCamera}
-              className="h-11"
-            >
-              <CameraOff className="h-4 w-4" />
-              <span>Stop Camera</span>
-            </Button>
-          )}
-
-          {torchSupported && isScanning && (
-            <Button
-              type="button"
-              variant={torchOn ? "default" : "outline"}
-              onClick={() => void toggleTorch()}
-              className="h-11"
-            >
-              <Flashlight className="h-4 w-4" />
-              <span>{torchOn ? "Flashlight On" : "Flashlight"}</span>
-            </Button>
-          )}
-
-          <Button
-            type="button"
-            variant="outline"
-            disabled={disabled}
-            onClick={() => fileInputRef.current?.click()}
-            className="h-11"
-          >
-            <Upload className="h-4 w-4" />
-            <span>Upload Barcode Image</span>
-          </Button>
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept="image/*"
-            onChange={handleImageUpload}
-            className="hidden"
-          />
-        </div>
-
-        {devices.length > 1 && (
-          <div className="flex items-center gap-2 min-w-[200px]">
-            <SwitchCamera className="h-4 w-4 text-[#64748B] shrink-0" />
-            <Select
-              aria-label="Select camera"
-              value={selectedDeviceId}
-              onChange={(e) => handleSwitchCamera(e.target.value)}
-            >
-              {devices.map((dev, index) => (
-                <option key={dev.deviceId} value={dev.deviceId}>
-                  {dev.label || `Camera ${index + 1}`}
-                </option>
-              ))}
-            </Select>
-          </div>
-        )}
-      </div>
-
-      {/* Live Video Preview */}
-      <div className="relative overflow-hidden rounded-xl border border-slate-200 bg-slate-950 aspect-[16/10] sm:aspect-[16/9] max-h-[380px] w-full flex items-center justify-center">
-        <video
-          ref={videoRef}
-          muted
-          playsInline
-          autoPlay
-          className="h-full w-full object-cover"
-        />
-
-        {isScanning && (
-          <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center p-6">
-            <div className="relative h-40 w-72 max-w-[85%] rounded-xl border-2 border-emerald-400/90 shadow-[0_0_0_9999px_rgba(15,23,42,0.38)]">
-              <div className="absolute inset-x-3 top-1/2 h-0.5 -translate-y-1/2 bg-emerald-400/80 animate-pulse" />
-            </div>
-            <span className="mt-4 rounded-full bg-slate-900/80 px-3 py-1 text-xs font-medium text-white">
-              Align ISBN / book barcode inside the frame
-            </span>
-          </div>
-        )}
-
-        {!isScanning && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-900/90 p-6 text-center text-white">
-            <Camera className="h-10 w-10 text-emerald-400" />
-            <p className="text-sm font-semibold">
-              {disabled
-                ? "Enter & confirm Accession Number first to unlock camera"
-                : "Camera preview stopped"}
-            </p>
-            <p className="max-w-md text-xs text-slate-300">
-              Supports ISBN-13, ISBN-10, EAN-13, EAN-8, UPC-A, Code 128, Code 39, and QR codes.
-              Camera stops automatically once a barcode is captured.
-            </p>
-            {lastScanned && !disabled && (
+        {cameraScanMode === "barcode" ? (
+          <div className="flex flex-wrap items-center gap-2">
+            {!isScanning ? (
               <Button
                 type="button"
-                size="sm"
-                variant="secondary"
                 onClick={() => void startCamera()}
-                className="mt-2"
+                disabled={disabled}
+                className="h-11"
               >
-                <RefreshCw className="h-3.5 w-3.5" />
-                <span>Rescan Another Barcode</span>
+                <Camera className="h-4 w-4" />
+                <span>{lastScanned ? "Rescan with Camera" : "Start Camera"}</span>
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                variant="destructive"
+                onClick={stopCamera}
+                className="h-11"
+              >
+                <CameraOff className="h-4 w-4" />
+                <span>Stop Camera</span>
               </Button>
             )}
+
+            {torchSupported && isScanning && (
+              <Button
+                type="button"
+                variant={torchOn ? "default" : "outline"}
+                onClick={() => void toggleTorch()}
+                className="h-11"
+              >
+                <Flashlight className="h-4 w-4" />
+                <span>{torchOn ? "Flashlight On" : "Flashlight"}</span>
+              </Button>
+            )}
+
+            <Button
+              type="button"
+              variant="outline"
+              disabled={disabled}
+              onClick={() => fileInputRef.current?.click()}
+              className="h-11"
+            >
+              <Upload className="h-4 w-4" />
+              <span>Upload Barcode Image</span>
+            </Button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              onChange={handleImageUpload}
+              className="hidden"
+            />
+
+            {devices.length > 1 && (
+              <div className="flex items-center gap-2 min-w-[200px]">
+                <SwitchCamera className="h-4 w-4 text-[#64748B] shrink-0" />
+                <Select
+                  aria-label="Select camera"
+                  value={selectedDeviceId}
+                  onChange={(e) => handleSwitchCamera(e.target.value)}
+                >
+                  {devices.map((dev, index) => (
+                    <option key={dev.deviceId} value={dev.deviceId}>
+                      {dev.label || `Camera ${index + 1}`}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge variant="success" className="h-8 px-3 text-xs gap-1.5">
+              <Sparkles className="h-3.5 w-3.5" />
+              <span>AI Book Scan Active — Front &amp; Back Cover Capture</span>
+            </Badge>
           </div>
         )}
+
+        {/* Two-Position Horizontal Sliding Toggle Switch (Exact Top-Right Placement) */}
+        <div
+          role="radiogroup"
+          aria-label="Camera scanning mode"
+          className="relative ml-auto inline-grid grid-cols-2 rounded-full border border-slate-200 bg-slate-100 p-1 shadow-xs"
+        >
+          <span
+            aria-hidden="true"
+            className={`pointer-events-none absolute inset-y-1 left-1 w-[calc(50%-0.25rem)] rounded-full bg-[#065F46] shadow-xs transition-transform duration-200 ease-out ${
+              cameraScanMode === "ai_book" ? "translate-x-full" : "translate-x-0"
+            }`}
+          />
+          <button
+            type="button"
+            role="radio"
+            aria-checked={cameraScanMode === "barcode"}
+            onClick={() => handleScanModeToggle("barcode")}
+            className={`relative z-10 inline-flex items-center justify-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+              cameraScanMode === "barcode"
+                ? "text-white"
+                : "text-[#475569] hover:text-[#0F172A]"
+            }`}
+          >
+            <Barcode className="h-3.5 w-3.5" />
+            <span>Barcode Scan</span>
+          </button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={cameraScanMode === "ai_book"}
+            onClick={() => handleScanModeToggle("ai_book")}
+            className={`relative z-10 inline-flex items-center justify-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+              cameraScanMode === "ai_book"
+                ? "text-white"
+                : "text-[#475569] hover:text-[#0F172A]"
+            }`}
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            <span>AI Book Scan</span>
+          </button>
+        </div>
       </div>
 
-      {lastScanned && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs">
-          <div className="flex items-center gap-2 text-[#065F46]">
-            <CheckCircle2 className="h-4 w-4 shrink-0" />
-            <span>
-              Captured: <strong className="font-mono text-sm">{lastScanned.rawBarcode}</strong>
-            </span>
-            <Badge variant="default">{lastScanned.detectedFormat}</Badge>
+      {cameraScanMode === "ai_book" ? (
+        disabled ? (
+          <div className="relative overflow-hidden rounded-xl border border-slate-200 bg-slate-900 min-h-[260px] w-full flex flex-col items-center justify-center gap-2 p-6 text-center text-white">
+            <Lock className="h-9 w-9 text-emerald-400" />
+            <p className="text-sm font-semibold">
+              Enter &amp; confirm Accession Number first to unlock AI Book Scan
+            </p>
+            <p className="max-w-md text-xs text-slate-300">
+              AI Book Scan captures Front Cover, Back Cover, Title Page, and Copyright Page to
+              identify books without needing a barcode.
+            </p>
           </div>
-          <span className="text-[#64748B]">
-            {new Date(lastScanned.timestamp).toLocaleTimeString()}
-          </span>
-        </div>
-      )}
+        ) : (
+          <div className="w-full">{aiBookPanel}</div>
+        )
+      ) : (
+        <>
+          {/* Live Video Preview (LEFT: Barcode Scan Mode) */}
+          <div className="relative overflow-hidden rounded-xl border border-slate-200 bg-slate-950 aspect-[16/10] sm:aspect-[16/9] max-h-[380px] w-full flex items-center justify-center">
+            <video
+              ref={videoRef}
+              muted
+              playsInline
+              autoPlay
+              className="h-full w-full object-cover"
+            />
 
-      {cameraError && (
-        <div className="flex items-start gap-2.5 rounded-xl border border-red-200 bg-red-50 p-3.5 text-xs text-[#DC2626]">
-          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-          <div className="space-y-1">
-            <p className="font-semibold">Camera Notice</p>
-            <p>{cameraError}</p>
+            {isScanning && (
+              <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center p-6">
+                <div className="relative h-40 w-72 max-w-[85%] rounded-xl border-2 border-emerald-400/90 shadow-[0_0_0_9999px_rgba(15,23,42,0.38)]">
+                  <div className="absolute inset-x-3 top-1/2 h-0.5 -translate-y-1/2 bg-emerald-400/80 animate-pulse" />
+                </div>
+                <span className="mt-4 rounded-full bg-slate-900/80 px-3 py-1 text-xs font-medium text-white">
+                  Align ISBN / book barcode inside the frame
+                </span>
+              </div>
+            )}
+
+            {!isScanning && (
+              <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-900/90 p-6 text-center text-white">
+                <Camera className="h-10 w-10 text-emerald-400" />
+                <p className="text-sm font-semibold">
+                  {disabled
+                    ? "Enter & confirm Accession Number first to unlock camera"
+                    : "Camera preview stopped"}
+                </p>
+                <p className="max-w-md text-xs text-slate-300">
+                  Supports ISBN-13, ISBN-10, EAN-13, EAN-8, UPC-A, Code 128, Code 39, and QR codes.
+                  Camera stops automatically once a barcode is captured.
+                </p>
+                {lastScanned && !disabled && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => void startCamera()}
+                    className="mt-2"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    <span>Rescan Another Barcode</span>
+                  </Button>
+                )}
+              </div>
+            )}
           </div>
-        </div>
+
+          {lastScanned && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs">
+              <div className="flex items-center gap-2 text-[#065F46]">
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+                <span>
+                  Captured: <strong className="font-mono text-sm">{lastScanned.rawBarcode}</strong>
+                </span>
+                <Badge variant="default">{lastScanned.detectedFormat}</Badge>
+              </div>
+              <span className="text-[#64748B]">
+                {new Date(lastScanned.timestamp).toLocaleTimeString()}
+              </span>
+            </div>
+          )}
+
+          {cameraError && (
+            <div className="flex items-start gap-2.5 rounded-xl border border-red-200 bg-red-50 p-3.5 text-xs text-[#DC2626]">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+              <div className="space-y-1">
+                <p className="font-semibold">Camera Notice</p>
+                <p>{cameraError}</p>
+              </div>
+            </div>
+          )}
+        </>
       )}
     </div>
   );

@@ -7,7 +7,8 @@ import {
   type AccessionStatus,
 } from "@/components/scanner/AccessionNumberInput";
 import { ScannerModeSelector } from "@/components/scanner/ScannerModeSelector";
-import { CameraScanner } from "@/components/scanner/CameraScanner";
+import { CameraScanner, type CameraScanMode } from "@/components/scanner/CameraScanner";
+import { BookPhotoScanner, type PhotoSlotItem } from "@/components/scanner/BookPhotoScanner";
 import { HardwareScanner } from "@/components/scanner/HardwareScanner";
 import { ManualScanner } from "@/components/scanner/ManualScanner";
 import { BookPreviewCard } from "@/components/books/BookPreviewCard";
@@ -139,6 +140,10 @@ export function ScanBookWorkspace({
   const [scannerMode, setScannerMode] = React.useState<ScannerMode>(
     settings.preferred_scanner_mode
   );
+  const [cameraScanMode, setCameraScanMode] = React.useState<CameraScanMode>("barcode");
+  const [capturedPhotos, setCapturedPhotos] = React.useState<PhotoSlotItem[]>([]);
+  const [photoCaptureHint, setPhotoCaptureHint] = React.useState<"camera" | "upload">("upload");
+  const photoWorkspaceRef = React.useRef<HTMLDivElement | null>(null);
   const [scannerReadyPulse, setScannerReadyPulse] = React.useState(0);
 
   const [lookupLoading, setLookupLoading] = React.useState(false);
@@ -871,7 +876,17 @@ export function ScanBookWorkspace({
             warnings: data.warnings ?? [],
             autoOpenPhotoFallback: Boolean(data.requiresPhotoFallback ?? true),
           });
+          // Section 7: Automatic fallback switches Phone Camera toggle RIGHT -> AI Book Scan
+          // while preserving raw barcode, Accession Number, and partial retrieved metadata
+          setScannerMode("camera");
+          setCameraScanMode("ai_book");
           setShowForm(true);
+          toast({
+            title: "Switched to AI Book Scan",
+            description:
+              "We could not identify this book using its barcode. Capture the Front & Back covers to continue AI research.",
+            variant: "info",
+          });
 
           void logScanEvent({
             rawBarcode: localValidation.rawBarcode,
@@ -1114,6 +1129,8 @@ export function ScanBookWorkspace({
       setShowForm(false);
       setNotFoundState(null);
       setRequestedPhotoSlot(null);
+      setCapturedPhotos([]);
+      setCameraScanMode("barcode");
       setDiscoveryStages([]);
       setActiveDiscoveryId(null);
       setSourceReferences([]);
@@ -1412,6 +1429,8 @@ export function ScanBookWorkspace({
               onClick={() => {
                 setMetadataSource("none");
                 setVerificationStatus("pending_verification");
+                setScannerMode("camera");
+                setCameraScanMode("ai_book");
                 setEntry(
                   applySessionDefaults(
                     createEmptyExcelBookEntry(accessionNumber.trim(), settings.default_timezone),
@@ -1419,17 +1438,7 @@ export function ScanBookWorkspace({
                     sessionDefaults
                   )
                 );
-                setNotFoundState({
-                  rawBarcode: "",
-                  detectedFormat: "UNKNOWN",
-                  isIsbn: false,
-                  lookupStatus: "non_isbn_unmapped",
-                  providerStatuses: [],
-                  warnings: [
-                    "No barcode scanned. Capture front/back covers to extract details and search online.",
-                  ],
-                  autoOpenPhotoFallback: true,
-                });
+                setNotFoundState(null);
                 setShowForm(true);
               }}
               className="text-xs font-semibold text-[#065F46] hover:underline disabled:opacity-40 cursor-pointer"
@@ -1461,7 +1470,11 @@ export function ScanBookWorkspace({
 
         <ScannerModeSelector
           mode={scannerMode}
-          onChange={setScannerMode}
+          onChange={(next) => {
+            discoverAbortRef.current?.abort();
+            setLookupLoading(false);
+            setScannerMode(next);
+          }}
           disabled={false}
         />
 
@@ -1478,12 +1491,46 @@ export function ScanBookWorkspace({
         )}
 
         {scannerMode === "camera" && (
-          <CameraScanner
-            disabled={!isScannerUnlocked || lookupLoading}
-            soundEnabled={settings.scanner_sound_enabled}
-            vibrationEnabled={settings.scanner_vibration_enabled}
-            onDetected={(res) => void handleBarcodeCaptured(res.rawBarcode, res.detectedFormat)}
-          />
+          <div ref={photoWorkspaceRef}>
+            <CameraScanner
+              disabled={!isScannerUnlocked || lookupLoading}
+              soundEnabled={settings.scanner_sound_enabled}
+              vibrationEnabled={settings.scanner_vibration_enabled}
+              cameraScanMode={cameraScanMode}
+              onModeSwitchCleanup={() => {
+                discoverAbortRef.current?.abort();
+                setLookupLoading(false);
+              }}
+              onCameraScanModeChange={(nextMode) => setCameraScanMode(nextMode)}
+              onDetected={(res) => void handleBarcodeCaptured(res.rawBarcode, res.detectedFormat)}
+              aiBookPanel={
+                <BookPhotoScanner
+                  initialCaptureMode={photoCaptureHint}
+                  showFallbackNotice={Boolean(notFoundState)}
+                  requestedSlot={requestedPhotoSlot}
+                  photos={capturedPhotos}
+                  onPhotosChange={setCapturedPhotos}
+                  onBarcodeDetectedOnBackCover={(code) => {
+                    if (!rawScannedBarcode) setRawScannedBarcode(code);
+                  }}
+                  onApplyExtraction={handleApplyOcrExtraction}
+                  onSelectOnlineCandidate={handleSelectOnlineCandidate}
+                  onSearchWithExtracted={(q, t) => {
+                    setNotFoundState((prev) => ({
+                      rawBarcode: prev?.rawBarcode ?? rawScannedBarcode ?? q,
+                      detectedFormat: prev?.detectedFormat ?? detectedFormat ?? "UNKNOWN",
+                      isIsbn: prev?.isIsbn ?? t === "isbn",
+                      lookupStatus: prev?.lookupStatus ?? "not_found",
+                      providerStatuses: prev?.providerStatuses ?? [],
+                      warnings: prev?.warnings ?? [],
+                      autoOpenPhotoFallback: false,
+                    }));
+                    setShowForm(true);
+                  }}
+                />
+              }
+            />
+          </div>
         )}
 
         {scannerMode === "manual" && (
@@ -1521,16 +1568,10 @@ export function ScanBookWorkspace({
             }
           }}
           onScanBookPhotos={() => {
+            setScannerMode("camera");
+            setCameraScanMode("ai_book");
             setShowForm(true);
-            setNotFoundState((prev) => ({
-              rawBarcode: prev?.rawBarcode ?? rawScannedBarcode ?? "",
-              detectedFormat: prev?.detectedFormat ?? detectedFormat ?? "UNKNOWN",
-              isIsbn: prev?.isIsbn ?? false,
-              lookupStatus: prev?.lookupStatus ?? "not_found",
-              providerStatuses: prev?.providerStatuses ?? [],
-              warnings: prev?.warnings ?? [],
-              autoOpenPhotoFallback: true,
-            }));
+            photoWorkspaceRef.current?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
           }}
           onManualEntry={() => {
             setNotFoundState(null);
@@ -1551,6 +1592,15 @@ export function ScanBookWorkspace({
           warnings={notFoundState.warnings}
           autoOpenPhotoFallback={notFoundState.autoOpenPhotoFallback}
           requestedPhotoSlot={requestedPhotoSlot}
+          hideInlinePhotoScanner={scannerMode === "camera" && cameraScanMode === "ai_book"}
+          photos={capturedPhotos}
+          onPhotosChange={setCapturedPhotos}
+          onFocusPhotoScanner={(hint) => {
+            setPhotoCaptureHint(hint);
+            setScannerMode("camera");
+            setCameraScanMode("ai_book");
+            photoWorkspaceRef.current?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+          }}
           onRetrySearch={() =>
             void handleBarcodeCaptured(notFoundState.rawBarcode, notFoundState.detectedFormat)
           }
@@ -1612,15 +1662,9 @@ export function ScanBookWorkspace({
             onSaveAndNext={() => void submitSave(true)}
             onRequestPhotoCapture={(pageType) => {
               setRequestedPhotoSlot(pageType);
-              setNotFoundState((prev) => ({
-                rawBarcode: prev?.rawBarcode ?? rawScannedBarcode ?? "",
-                detectedFormat: prev?.detectedFormat ?? detectedFormat ?? "UNKNOWN",
-                isIsbn: prev?.isIsbn ?? false,
-                lookupStatus: prev?.lookupStatus ?? "incomplete_metadata",
-                providerStatuses: prev?.providerStatuses ?? [],
-                warnings: prev?.warnings ?? [],
-                autoOpenPhotoFallback: true,
-              }));
+              setScannerMode("camera");
+              setCameraScanMode("ai_book");
+              photoWorkspaceRef.current?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
             }}
           />
 
