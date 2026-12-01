@@ -364,7 +364,9 @@ export async function searchOpenLibrary(
       edition: null,
       volume: null,
       publisher_name: doc.publisher?.[0]?.trim() || null,
-      publisher_year: doc.first_publish_year ? String(doc.first_publish_year) : null,
+      // Work-level search.json only carries first_publish_year across all editions;
+      // keep edition year null until exact edition /isbn/{isbn}.json is verified.
+      publisher_year: null,
       publisher_place: null,
       subjects: normalizeTextList(doc.subject?.slice(0, 6)),
       keywords: normalizeTextList(doc.subject?.slice(0, 6)),

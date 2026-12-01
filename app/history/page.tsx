@@ -1,9 +1,12 @@
 import { AuthenticatedPageShell } from "@/components/layout/AuthenticatedPageShell";
 import { ScanHistoryClient } from "@/components/history/ScanHistoryClient";
+import { getOptionalServerSession } from "@/lib/auth/session";
 
 export const dynamic = "force-dynamic";
 
 export default async function ScanHistoryPage() {
+  const session = await getOptionalServerSession();
+
   return (
     <AuthenticatedPageShell>
       <div className="space-y-4">
@@ -14,7 +17,7 @@ export default async function ScanHistoryPage() {
             staff workstations.
           </p>
         </div>
-        <ScanHistoryClient />
+        <ScanHistoryClient userRole={session.user.role} />
       </div>
     </AuthenticatedPageShell>
   );

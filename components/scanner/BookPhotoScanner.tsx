@@ -23,15 +23,19 @@ import { Badge } from "@/components/ui/badge";
 import { preprocessBookImage, type CropRegionPct } from "@/lib/ocr/imagePreprocess";
 import {
   extractStructuredOcrSummary,
+  formatOcrLayoutHint,
   parseOcrBookPages,
   type OcrPageInput,
 } from "@/services/ocrService";
 import { inspectScannedBarcode } from "@/services/isbnValidator";
 import type {
+  FieldVerificationLabel,
   OcrExtractionResult,
+  OcrLineBlock,
   OcrPageType,
   ProviderStatus,
   SecondarySearchCandidate,
+  TwoPassVerificationReport,
 } from "@/types";
 
 export interface PhotoSlotItem {
@@ -85,6 +89,68 @@ async function decodeBarcodeFromBackCoverUrl(
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+interface RawTesseractLine {
+  text?: string;
+  bbox?: { x0: number; y0: number; x1: number; y1: number };
+  confidence?: number;
+}
+
+interface RawTesseractData {
+  blocks?: Array<{
+    paragraphs?: Array<{
+      lines?: RawTesseractLine[];
+    }>;
+  }> | null;
+  lines?: RawTesseractLine[];
+}
+
+function extractOcrLinesFromTesseractData(
+  data: unknown,
+  pageType: OcrPageType
+): OcrLineBlock[] | undefined {
+  const typed = data as RawTesseractData | null | undefined;
+  if (!typed) return undefined;
+
+  const collected: OcrLineBlock[] = [];
+  const pushLine = (line: RawTesseractLine) => {
+    const clean = (line.text ?? "").trim();
+    if (!clean) return;
+    const bbox =
+      line.bbox &&
+      Number.isFinite(line.bbox.x0) &&
+      Number.isFinite(line.bbox.y0) &&
+      Number.isFinite(line.bbox.x1) &&
+      Number.isFinite(line.bbox.y1)
+        ? line.bbox
+        : undefined;
+    collected.push({
+      text: clean,
+      bbox,
+      height: bbox ? Math.max(1, bbox.y1 - bbox.y0) : undefined,
+      confidence: typeof line.confidence === "number" ? line.confidence : undefined,
+      pageType,
+    });
+  };
+
+  if (Array.isArray(typed.blocks)) {
+    for (const block of typed.blocks) {
+      if (!Array.isArray(block?.paragraphs)) continue;
+      for (const para of block.paragraphs) {
+        if (!Array.isArray(para?.lines)) continue;
+        for (const line of para.lines) {
+          pushLine(line);
+        }
+      }
+    }
+  } else if (Array.isArray(typed.lines)) {
+    for (const line of typed.lines) {
+      pushLine(line);
+    }
+  }
+
+  return collected.length > 0 ? collected : undefined;
 }
 
 interface CoreCardMeta {
@@ -151,6 +217,7 @@ export function BookPhotoScanner({
   photos: controlledPhotos,
   onPhotosChange,
   autoAnalyzeOnCovers = true,
+  reanalyzeTrigger,
   onBarcodeDetectedOnBackCover,
   onApplyExtraction,
   onSearchWithExtracted,
@@ -162,6 +229,7 @@ export function BookPhotoScanner({
   photos?: PhotoSlotItem[];
   onPhotosChange?: React.Dispatch<React.SetStateAction<PhotoSlotItem[]>>;
   autoAnalyzeOnCovers?: boolean;
+  reanalyzeTrigger?: number;
   onBarcodeDetectedOnBackCover?: (rawBarcode: string) => void;
   onApplyExtraction: (result: OcrExtractionResult) => void;
   onSearchWithExtracted: (query: string, type: "title" | "author" | "isbn") => void;
@@ -574,11 +642,13 @@ export function BookPhotoScanner({
           `Extracting text ${i + 1} of ${photos.length} (${photo.pageType.replace("_", " ")})...`
         );
         const result = await worker.recognize(photo.ocrBlob);
+        const lines = extractOcrLinesFromTesseractData(result.data, photo.pageType);
         pageInputs.push({
           pageType: photo.pageType,
           text: result.data.text ?? "",
           confidence: result.data.confidence ?? 0,
           rotationApplied: photo.rotation,
+          lines,
         });
       }
       if (ctrl.signal.aborted) return;
@@ -600,9 +670,10 @@ export function BookPhotoScanner({
       setEditableText(finalExtraction.combinedText);
       setRuntimeSteps((s) => ({ ...s, ocr: "done", vision: "active" }));
 
-      // Optional server-side multimodal vision enhancement (Gemini Vision / OpenAI Vision)
+      // Optional server-side multimodal vision enhancement (Gemini Vision / OpenAI Vision + Pass 2 Verifier)
       try {
         setVisionLoading(true);
+        const layoutHint = formatOcrLayoutHint(pageInputs) || finalExtraction.combinedText;
         const visionRes = await fetch("/api/books/analyze-images", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -612,30 +683,46 @@ export function BookPhotoScanner({
               pageType: p.pageType,
               base64Jpeg: p.base64Jpeg,
             })),
-            ocrTextHint: finalExtraction.combinedText || undefined,
+            ocrTextHint: layoutHint || undefined,
           }),
         });
         const vBody = (await visionRes.json().catch(() => ({}))) as {
           configured?: boolean;
+          coverMismatchDetected?: boolean;
+          coverMismatchReason?: string | null;
+          conflictingFields?: string[];
+          missingFields?: string[];
+          verificationReport?: TwoPassVerificationReport;
+          fieldEvidence?: Record<
+            string,
+            { originalText?: string | null; sourcePage?: string | null; evidence?: string | null }
+          >;
           extracted?: {
             title?: string | null;
             subtitle?: string | null;
             authors?: string[];
+            editors?: string[];
+            translators?: string[];
             isbn13?: string | null;
             isbn10?: string | null;
             publisherName?: string | null;
             publisherYear?: string | null;
+            reprintYear?: string | null;
             publisherPlace?: string | null;
             edition?: string | null;
             volume?: string | null;
+            seriesName?: string | null;
             pageCount?: string | null;
             callNumber?: string | null;
             subjectName?: string | null;
             keywords?: string[];
+            language?: string | null;
             detectedMrp?: string | null;
             invoicePrice?: string | null;
             billNumber?: string | null;
             billDate?: string | null;
+            frontBackSameBook?: boolean;
+            coverMismatchReason?: string | null;
             sourcePage?: OcrPageType;
             engine?: "gemini_vision" | "openai_vision";
           } | null;
@@ -645,9 +732,35 @@ export function BookPhotoScanner({
         if (vBody.configured && vBody.extracted) {
           const ext = vBody.extracted;
           const srcPage = ext.sourcePage ?? photos[0]?.pageType ?? "front_cover";
+          const nextEvidence: NonNullable<OcrExtractionResult["fieldEvidence"]> = {
+            ...(finalExtraction.fieldEvidence ?? {}),
+          };
+          if (vBody.fieldEvidence) {
+            for (const [k, ev] of Object.entries(vBody.fieldEvidence)) {
+              if (!ev) continue;
+              const status: FieldVerificationLabel = vBody.verificationReport?.verified
+                ? "Verified"
+                : "Extracted from image";
+              nextEvidence[k] = {
+                originalOcrText:
+                  ev.originalText ?? nextEvidence[k]?.originalOcrText ?? undefined,
+                sourcePage: (ev.sourcePage as OcrPageType | undefined) ?? srcPage,
+                evidence: ev.evidence ?? nextEvidence[k]?.evidence ?? undefined,
+                status,
+              };
+            }
+          }
+
+          const mismatchFlag = Boolean(
+            vBody.coverMismatchDetected || ext.frontBackSameBook === false
+          );
+          const mismatchText =
+            vBody.coverMismatchReason ?? ext.coverMismatchReason ?? null;
+
           finalExtraction = {
             ...finalExtraction,
-            engine: "tesseract+gemini",
+            engine:
+              ext.engine === "openai_vision" ? "tesseract+openai" : "tesseract+gemini",
             title: ext.title
               ? { value: ext.title, confidence: "high", sourcePage: srcPage }
               : finalExtraction.title,
@@ -655,6 +768,8 @@ export function BookPhotoScanner({
               ? { value: ext.subtitle, confidence: "high", sourcePage: srcPage }
               : finalExtraction.subtitle,
             authors: ext.authors?.length ? ext.authors : finalExtraction.authors,
+            editors: ext.editors?.length ? ext.editors : finalExtraction.editors,
+            translators: ext.translators?.length ? ext.translators : finalExtraction.translators,
             isbn13: ext.isbn13
               ? { value: ext.isbn13, confidence: "high", sourcePage: srcPage }
               : finalExtraction.isbn13,
@@ -667,6 +782,9 @@ export function BookPhotoScanner({
             publisherYear: ext.publisherYear
               ? { value: ext.publisherYear, confidence: "high", sourcePage: srcPage }
               : finalExtraction.publisherYear,
+            reprintYear: ext.reprintYear
+              ? { value: ext.reprintYear, confidence: "medium", sourcePage: srcPage }
+              : finalExtraction.reprintYear,
             publisherPlace: ext.publisherPlace
               ? { value: ext.publisherPlace, confidence: "high", sourcePage: srcPage }
               : finalExtraction.publisherPlace,
@@ -676,6 +794,9 @@ export function BookPhotoScanner({
             volume: ext.volume
               ? { value: ext.volume, confidence: "high", sourcePage: srcPage }
               : finalExtraction.volume,
+            seriesName: ext.seriesName
+              ? { value: ext.seriesName, confidence: "medium", sourcePage: srcPage }
+              : finalExtraction.seriesName,
             pageCount: ext.pageCount
               ? { value: ext.pageCount, confidence: "high", sourcePage: srcPage }
               : finalExtraction.pageCount,
@@ -686,6 +807,7 @@ export function BookPhotoScanner({
               ? { value: ext.subjectName, confidence: "medium", sourcePage: srcPage }
               : finalExtraction.subjectName,
             keywords: ext.keywords?.length ? ext.keywords : finalExtraction.keywords,
+            language: ext.language ?? finalExtraction.language,
             detectedMrp: ext.detectedMrp ?? finalExtraction.detectedMrp,
             invoicePrice: ext.invoicePrice
               ? { value: ext.invoicePrice, confidence: "medium", sourcePage: "purchase_invoice" }
@@ -696,12 +818,22 @@ export function BookPhotoScanner({
             billDate: ext.billDate
               ? { value: ext.billDate, confidence: "medium", sourcePage: "purchase_invoice" }
               : finalExtraction.billDate,
+            fieldEvidence: nextEvidence,
+            conflictingFields: vBody.conflictingFields ?? finalExtraction.conflictingFields,
+            missingFields: vBody.missingFields ?? finalExtraction.missingFields,
+            coverMismatchDetected: mismatchFlag,
+            coverMismatchReason: mismatchText,
+            verificationReport: vBody.verificationReport,
             suggestedTitleQuery: ext.title ?? finalExtraction.suggestedTitleQuery,
             suggestedAuthorQuery: ext.authors?.[0] ?? finalExtraction.suggestedAuthorQuery,
           };
           setExtraction(finalExtraction);
           const engLabel = ext.engine === "openai_vision" ? "OpenAI Vision" : "Gemini Vision";
-          setVisionNotice(`Enhanced with ${engLabel}.`);
+          setVisionNotice(
+            vBody.verificationReport
+              ? `Enhanced with ${engLabel} + Pass 2 Verification (${vBody.verificationReport.verifierProvider}).`
+              : `Enhanced with ${engLabel}.`
+          );
           setRuntimeSteps((s) => ({ ...s, vision: "done", visionDetail: engLabel }));
         } else {
           if (vBody.warnings?.length) setVisionNotice(vBody.warnings[0]);
@@ -725,10 +857,17 @@ export function BookPhotoScanner({
       const cands = await runSecondaryOnlineSearch(finalExtraction, ctrl.signal);
       if (ctrl.signal.aborted) return;
 
-      // Automatically populate the 24-column form once verified match or extracted info exists
-      const bestMatch = cands.find(
-        (c) => c.verdict === "exact_edition_match" || c.verdict === "partial_match"
-      );
+      // Automatically populate the 24-column form ONLY when strong match verified
+      // and no front/back cover mismatch warning is present.
+      const bestMatch = !finalExtraction.coverMismatchDetected
+        ? cands.find(
+            (c) =>
+              c.verdict === "exact_edition_match" ||
+              (c.verdict === "partial_match" &&
+                c.matchReasons.length >= 2 &&
+                c.mismatchReasons.length === 0)
+          )
+        : undefined;
       if (bestMatch && onSelectOnlineCandidate) {
         setRuntimeSteps((s) => ({ ...s, autoFill: "active" }));
         onSelectOnlineCandidate(bestMatch, finalExtraction);
@@ -769,6 +908,19 @@ export function BookPhotoScanner({
     lastAutoSignatureRef.current = sig;
     void runFullPhotoAnalysisAndSearch();
   }, [autoAnalyzeOnCovers, frontCoverId, backCoverId, analyzingAndSearching, runFullPhotoAnalysisAndSearch]);
+
+  const lastReanalyzeTriggerRef = React.useRef<number | undefined>(reanalyzeTrigger);
+  React.useEffect(() => {
+    if (
+      reanalyzeTrigger !== undefined &&
+      reanalyzeTrigger !== lastReanalyzeTriggerRef.current &&
+      reanalyzeTrigger > 0 &&
+      photos.length > 0
+    ) {
+      lastReanalyzeTriggerRef.current = reanalyzeTrigger;
+      void runFullPhotoAnalysisAndSearch();
+    }
+  }, [reanalyzeTrigger, photos.length, runFullPhotoAnalysisAndSearch]);
 
   const handleReparseAndResearch = async () => {
     const fallbackPage: OcrPageInput = {
@@ -1350,6 +1502,17 @@ export function BookPhotoScanner({
               <Badge variant="info">{extraction.engine}</Badge>
             </div>
 
+            {extraction.coverMismatchDetected && (
+              <div className="flex items-start gap-2 rounded-lg border border-red-300 bg-red-50 p-2.5 text-xs text-red-900">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-[#DC2626] mt-0.5" />
+                <span>
+                  <strong>Front / Back Cover Mismatch Warning:</strong>{" "}
+                  {extraction.coverMismatchReason ||
+                    "Front cover and back cover photos appear to belong to different books. Verify title and ISBN before saving."}
+                </span>
+              </div>
+            )}
+
             {extraction.detectedMrp && (
               <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 p-2.5 text-xs text-amber-950">
                 <AlertTriangle className="h-4 w-4 shrink-0 text-[#D97706] mt-0.5" />
@@ -1364,9 +1527,24 @@ export function BookPhotoScanner({
               <div>
                 <strong>Title:</strong> {extraction.title?.value || "—"}
               </div>
+              {extraction.subtitle?.value && (
+                <div>
+                  <strong>Sub-Title:</strong> {extraction.subtitle.value}
+                </div>
+              )}
               <div>
                 <strong>Authors:</strong> {extraction.authors.join(", ") || "—"}
               </div>
+              {extraction.editors && extraction.editors.length > 0 && (
+                <div>
+                  <strong>Editors:</strong> {extraction.editors.join(", ")}
+                </div>
+              )}
+              {extraction.translators && extraction.translators.length > 0 && (
+                <div>
+                  <strong>Translators:</strong> {extraction.translators.join(", ")}
+                </div>
+              )}
               <div>
                 <strong>ISBN-13:</strong> {extraction.isbn13?.value || "—"}
               </div>
@@ -1376,6 +1554,9 @@ export function BookPhotoScanner({
               <div>
                 <strong>Year / Place:</strong> {extraction.publisherYear?.value || "—"} /{" "}
                 {extraction.publisherPlace?.value || "—"}
+                {extraction.reprintYear?.value
+                  ? ` (Reprint: ${extraction.reprintYear.value})`
+                  : ""}
               </div>
               <div>
                 <strong>Edition / Pages:</strong> {extraction.edition?.value || "—"} /{" "}

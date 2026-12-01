@@ -19,6 +19,7 @@ import { Select } from "@/components/ui/select";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
+import { inspectExcelEntryAnomalies } from "@/lib/metadata/fieldGuards";
 import type {
   ExcelBookEntry,
   FieldProvenance,
@@ -170,6 +171,10 @@ export function BookDetailsForm({
   notApplicableFields = [],
   onToggleNotApplicable,
   extraAuthors = [],
+  editors = [],
+  translators = [],
+  seriesName = null,
+  reprintYear = null,
   settings,
   verificationStatus,
   onVerificationStatusChange,
@@ -196,6 +201,10 @@ export function BookDetailsForm({
   notApplicableFields?: string[];
   onToggleNotApplicable?: (fieldKey: keyof ExcelBookEntry) => void;
   extraAuthors?: string[];
+  editors?: string[];
+  translators?: string[];
+  seriesName?: string | null;
+  reprintYear?: string | null;
   settings: LibrarySettings;
   verificationStatus: VerificationStatus;
   onVerificationStatusChange: (status: VerificationStatus) => void;
@@ -336,6 +345,49 @@ export function BookDetailsForm({
             </Button>
           </div>
         </div>
+
+        {(editors.length > 0 || translators.length > 0 || seriesName || reprintYear) && (
+          <div className="mb-4 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-[#334155] flex flex-wrap gap-x-5 gap-y-1">
+            {editors.length > 0 && (
+              <span>
+                <strong>Editors (separate from Authors):</strong> {editors.join(", ")}
+              </span>
+            )}
+            {translators.length > 0 && (
+              <span>
+                <strong>Translators:</strong> {translators.join(", ")}
+              </span>
+            )}
+            {seriesName && (
+              <span>
+                <strong>Series:</strong> {seriesName}
+              </span>
+            )}
+            {reprintYear && (
+              <span>
+                <strong>Reprint Year (distinct from Edition Year):</strong> {reprintYear}
+              </span>
+            )}
+          </div>
+        )}
+
+        {(() => {
+          const liveAnomalies = entry.title || entry.author1
+            ? inspectExcelEntryAnomalies(entry)
+            : [];
+          if (liveAnomalies.length === 0) return null;
+          return (
+            <div className="mb-4 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950 space-y-1">
+              <div className="flex items-center gap-1.5 font-semibold text-[#B45309]">
+                <AlertTriangle className="h-4 w-4 shrink-0" />
+                <span>Bibliographic Field Sanity Check</span>
+              </div>
+              {liveAnomalies.map((iss, idx) => (
+                <p key={`${iss.code}-${idx}`}>• {iss.message}</p>
+              ))}
+            </div>
+          );
+        })()}
 
         {extraAuthors.length > 0 && (
           <div className="mb-4 rounded-xl border border-sky-200 bg-sky-50 px-3.5 py-2.5 text-xs text-sky-900">

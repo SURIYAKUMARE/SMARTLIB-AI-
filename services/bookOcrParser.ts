@@ -1,18 +1,64 @@
 import type {
+  FieldVerificationLabel,
   NormalizedBookMetadata,
   OcrConfidenceLevel,
   OcrExtractionResult,
   OcrFieldResult,
+  OcrLineBlock,
   OcrPageType,
 } from "@/types";
 import { normalizeIsbn } from "@/services/isbnNormalizer";
 import { normalizeTextList } from "@/lib/metadata/normalize";
+import {
+  METADATA_EXTRACTION_VERSION,
+  containsIsbnPattern,
+  detectScriptLanguage,
+  looksLikeCopyrightOrNoise,
+  looksLikeNonAuthorRoleCredit,
+  looksLikePriceOrMrp,
+  looksLikePromotionalSlogan,
+  parseEditionAndReprintYears,
+  sanitizeAuthorCandidates,
+  splitTitleAndSubtitle,
+  stripAuthorIndicatorPrefix,
+  stripNonAuthorIndicatorPrefix,
+} from "@/lib/metadata/fieldGuards";
 
 export interface OcrPageInput {
   pageType: OcrPageType;
   text: string;
   confidence: number;
   rotationApplied: number;
+  imageWidth?: number;
+  imageHeight?: number;
+  lines?: OcrLineBlock[];
+}
+
+interface ClassifiedLine {
+  text: string;
+  pageType: OcrPageType;
+  confidence: number;
+  height: number;
+  normalizedY: number;
+  relativeSize: number;
+  role:
+    | "isbn"
+    | "price"
+    | "copyright"
+    | "reprint"
+    | "edition"
+    | "volume"
+    | "series"
+    | "publisher"
+    | "printer_distributor"
+    | "place"
+    | "author_label_only"
+    | "author"
+    | "editor"
+    | "translator"
+    | "other_credit"
+    | "slogan"
+    | "candidate";
 }
 
 function toConfidenceLevel(numericConf: number, bonus = 0): OcrConfidenceLevel {
@@ -35,7 +81,6 @@ function extractValidIsbnsFromText(text: string): {
     if (m[1]) candidates.push(m[1]);
   }
 
-  // Fallback: standalone 13-digit 978/979 sequence with hyphens/spaces
   const standalone13 = text.matchAll(/\b(97[89][\s-]*(?:\d[\s-]*){10})\b/g);
   for (const m of standalone13) {
     if (m[1]) candidates.push(m[1]);
@@ -57,15 +102,6 @@ function extractValidIsbnsFromText(text: string): {
   return { isbn13, isbn10 };
 }
 
-function extractYearFromCopyright(text: string): string | null {
-  const explicit = text.match(
-    /(?:©|copyright|\(c\)|published|reprint(?:ed)?|edition)\D{0,25}\b(19\d{2}|20\d{2})\b/i
-  );
-  if (explicit?.[1]) return explicit[1];
-  const anyYear = text.match(/\b(19[5-9]\d|20[0-3]\d)\b/);
-  return anyYear?.[1] ?? null;
-}
-
 function extractEdition(text: string): string | null {
   const match = text.match(
     /\b((?:\d{1,2}(?:st|nd|rd|th)|first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|revised|updated|international|indian|student)\s+(?:edition|ed\.?))\b/i
@@ -80,8 +116,16 @@ function extractVolume(text: string): string | null {
   return match?.[1] ? match[1].trim() : null;
 }
 
+function extractSeries(text: string): string | null {
+  const labeled = text.match(/(?:Series)\s*[:\-]\s*([^\r\n]{3,80})/i);
+  if (labeled?.[1]) return labeled[1].trim();
+  const named = text.match(
+    /\b([A-Z][A-Za-z0-9'’\s\-]{2,55}\s+(?:Outline\s+Series|Book\s+Series|Lecture\s+Notes|Classics|Series))\b/
+  );
+  return named?.[1] ? named[1].trim() : null;
+}
+
 function extractPageCount(pages: OcrPageInput[]): OcrFieldResult | undefined {
-  // 1. Check Last Numbered Page first
   const lastPageInputs = pages.filter((p) => p.pageType === "last_page");
   for (const page of lastPageInputs) {
     const nums = Array.from(page.text.matchAll(/\b(\d{2,4})\b/g))
@@ -93,11 +137,12 @@ function extractPageCount(pages: OcrPageInput[]): OcrFieldResult | undefined {
         value: String(maxNum),
         confidence: toConfidenceLevel(page.confidence, 5),
         sourcePage: "last_page",
+        originalOcrText: page.text.slice(0, 120),
+        evidence: "Last numbered page OCR",
       };
     }
   }
 
-  // 2. Check separately numbered sections like "xvi + 412 p." or explicit "412 pages" / "412 pp."
   for (const page of pages) {
     const romanPlus = page.text.match(
       /\b[ivxlcdm]+\s*(?:\+|,|and)\s*(\d{2,4})\s*(?:pages|pp\.?|p\.)\b/i
@@ -109,6 +154,8 @@ function extractPageCount(pages: OcrPageInput[]): OcrFieldResult | undefined {
           value: String(val),
           confidence: toConfidenceLevel(page.confidence, -5),
           sourcePage: page.pageType,
+          originalOcrText: romanPlus[0],
+          evidence: `Front-matter + main pages notation (${romanPlus[0]})`,
         };
       }
     }
@@ -121,6 +168,8 @@ function extractPageCount(pages: OcrPageInput[]): OcrFieldResult | undefined {
           value: String(val),
           confidence: toConfidenceLevel(page.confidence),
           sourcePage: page.pageType,
+          originalOcrText: match[0],
+          evidence: `Explicit page count text (${match[0]})`,
         };
       }
     }
@@ -129,7 +178,11 @@ function extractPageCount(pages: OcrPageInput[]): OcrFieldResult | undefined {
   return undefined;
 }
 
-function extractCallNumber(text: string, sourcePage: OcrPageType, conf: number): OcrFieldResult | undefined {
+function extractCallNumber(
+  text: string,
+  sourcePage: OcrPageType,
+  conf: number
+): OcrFieldResult | undefined {
   const labeled = text.match(
     /(?:Call\s*No\.?|DDC|Dewey|Classification|LC)\s*[:#]?\s*([A-Z]{0,3}\s*\d{1,4}(?:\.\d+)?(?:\s*[A-Z]\d*)?)/i
   );
@@ -138,19 +191,54 @@ function extractCallNumber(text: string, sourcePage: OcrPageType, conf: number):
       value: labeled[1].replace(/\s+/g, " ").trim(),
       confidence: toConfidenceLevel(conf),
       sourcePage,
+      originalOcrText: labeled[0],
+      evidence: "Call/Classification number label",
     };
   }
-  // Library of Congress CIP class pattern e.g. QA76.73.J38
   const lcPattern = text.match(/\b([A-Z]{1,2}\d{1,4}\.[A-Z]\d+(?:\.[A-Z0-9]+)?)\b/);
   if (lcPattern?.[1]) {
     return {
       value: lcPattern[1],
       confidence: toConfidenceLevel(conf, -5),
       sourcePage,
+      originalOcrText: lcPattern[0],
+      evidence: "CIP Library of Congress class pattern",
     };
   }
   return undefined;
 }
+
+const KNOWN_PLACES = [
+  "New Delhi",
+  "Delhi",
+  "Mumbai",
+  "Chennai",
+  "சென்னை",
+  "மதுரை",
+  "கோயம்புத்தூர்",
+  "Bengaluru",
+  "Bangalore",
+  "Hyderabad",
+  "Kolkata",
+  "Pune",
+  "Noida",
+  "London",
+  "New York",
+  "Boston",
+  "Cambridge",
+  "Oxford",
+  "Upper Saddle River",
+  "Hoboken",
+  "Singapore",
+  "San Francisco",
+  "Cham",
+  "Berlin",
+  "Tokyo",
+  "Sebastopol",
+];
+
+const INDIC_PUBLISHER_RX =
+  /(?:Press|Publications?|Publishers?|Publishing|McGraw|Pearson|O['’]Reilly|Addison|Prentice|Wiley|Springer|Elsevier|Oxford|Cambridge|PHI\s+Learning|Tata\s+McGraw|S\.?\s*Chand|Laxmi|BPB|Khanna|Penguin|HarperCollins|Macmillan|Vikas|Jaico|Rupa|Cengage|Sage|Routledge|MIT\s+Press|பதிப்பகம்|வெளியீடு|நூலகம்|प्रकाशन|पब्लिशर्स)/iu;
 
 function extractPublisherAndPlace(pages: OcrPageInput[]): {
   publisherName?: OcrFieldResult;
@@ -163,59 +251,39 @@ function extractPublisherAndPlace(pages: OcrPageInput[]): {
     ...pages.filter((p) => p.pageType === "front_cover"),
   ];
 
-  const KNOWN_PLACES = [
-    "New Delhi",
-    "Delhi",
-    "Mumbai",
-    "Chennai",
-    "Bengaluru",
-    "Bangalore",
-    "Hyderabad",
-    "Kolkata",
-    "Pune",
-    "Noida",
-    "London",
-    "New York",
-    "Boston",
-    "Cambridge",
-    "Oxford",
-    "Upper Saddle River",
-    "Hoboken",
-    "Singapore",
-    "San Francisco",
-    "Cham",
-    "Berlin",
-    "Tokyo",
-  ];
-
   let publisherName: OcrFieldResult | undefined;
   let publisherPlace: OcrFieldResult | undefined;
 
   for (const page of ordered) {
     if (!publisherName) {
       const pubMatch = page.text.match(
-        /(?:Published\s+by|Publishers?\s*:)\s*([^\n\r.;]{3,80})/i
+        /(?:Published\s+by|Publishers?\s*[:\-]|Imprint\s*[:\-])\s*([^\n\r.;]{3,90})/i
       );
-      if (pubMatch?.[1]) {
+      if (pubMatch?.[1] && !/^(?:printed|distributed)\b/i.test(pubMatch[1].trim())) {
         publisherName = {
           value: pubMatch[1].trim(),
           confidence: toConfidenceLevel(page.confidence),
           sourcePage: page.pageType,
+          originalOcrText: pubMatch[0],
+          evidence: `Publisher label on ${page.pageType.replace(/_/g, " ")}`,
         };
       } else {
         const lineMatch = page.text
           .split(/\r?\n/)
           .map((l) => l.trim())
-          .find((l) =>
-            /(Press|Publications|Publishers|Publishing|McGraw|Pearson|O'Reilly|Addison|Prentice|Wiley|Springer|Elsevier|Oxford|Cambridge|PHI Learning|Tata McGraw|S\.?\s*Chand|Laxmi|BPB)/i.test(
-              l
-            ) && l.length <= 90
+          .find(
+            (l) =>
+              INDIC_PUBLISHER_RX.test(l) &&
+              !/^(?:printed\s+(?:by|at)|distributed\s+by|sold\s+by)\b/i.test(l) &&
+              l.length <= 90
           );
         if (lineMatch) {
           publisherName = {
-            value: lineMatch.replace(/^published\s+by\s+/i, "").trim(),
+            value: lineMatch.replace(/^(?:published\s+by|©\s*\d{4})\s+/i, "").trim(),
             confidence: toConfidenceLevel(page.confidence, -5),
             sourcePage: page.pageType,
+            originalOcrText: lineMatch,
+            evidence: `Publisher imprint detected on ${page.pageType.replace(/_/g, " ")}`,
           };
         }
       }
@@ -223,12 +291,17 @@ function extractPublisherAndPlace(pages: OcrPageInput[]): {
 
     if (!publisherPlace) {
       for (const place of KNOWN_PLACES) {
-        const regex = new RegExp(`\\b${place}\\b`, "i");
-        if (regex.test(page.text)) {
+        const isAscii = /^[A-Za-z\s]+$/.test(place);
+        const matched = isAscii
+          ? new RegExp(`\\b${place}\\b`, "i").test(page.text)
+          : page.text.includes(place);
+        if (matched) {
           publisherPlace = {
             value: place,
             confidence: toConfidenceLevel(page.confidence),
             sourcePage: page.pageType,
+            originalOcrText: place,
+            evidence: `Publication location matched on ${page.pageType.replace(/_/g, " ")}`,
           };
           break;
         }
@@ -241,11 +314,234 @@ function extractPublisherAndPlace(pages: OcrPageInput[]): {
   return { publisherName, publisherPlace };
 }
 
-function extractTitleSubtitleAndAuthors(pages: OcrPageInput[]): {
+function buildClassifiedLines(page: OcrPageInput): ClassifiedLine[] {
+  const rawBlocks: Array<{
+    text: string;
+    height: number;
+    normalizedY: number;
+    confidence: number;
+  }> = [];
+
+  if (page.lines && page.lines.length > 0) {
+    const imgH = page.imageHeight && page.imageHeight > 0 ? page.imageHeight : 1000;
+    for (const ln of page.lines) {
+      const txt = ln.text.replace(/\s+/g, " ").trim();
+      if (!txt) continue;
+      const h =
+        ln.height ??
+        (ln.bbox ? Math.max(1, ln.bbox.y1 - ln.bbox.y0) : 24);
+      const y = ln.bbox ? Math.min(1, Math.max(0, ln.bbox.y0 / imgH)) : 0.5;
+      rawBlocks.push({
+        text: txt,
+        height: h,
+        normalizedY: y,
+        confidence: ln.confidence ?? page.confidence,
+      });
+    }
+  } else {
+    const split = page.text
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const total = Math.max(1, split.length);
+    split.forEach((txt, idx) => {
+      rawBlocks.push({
+        text: txt,
+        height: 24,
+        normalizedY: (idx + 0.5) / total,
+        confidence: page.confidence,
+      });
+    });
+  }
+
+  const heights = rawBlocks.map((b) => b.height).sort((a, b) => a - b);
+  const medianHeight = heights.length > 0 ? heights[Math.floor(heights.length / 2)] : 24;
+
+  const classified: ClassifiedLine[] = [];
+  for (let i = 0; i < rawBlocks.length; i++) {
+    const b = rawBlocks[i];
+    const t = b.text;
+    const rel = medianHeight > 0 ? b.height / medianHeight : 1;
+    let role: ClassifiedLine["role"] = "candidate";
+
+    if (/^\d+$/.test(t) || t.length < 2) {
+      continue;
+    } else if (/^https?:\/\/|^www\./i.test(t)) {
+      continue;
+    } else if (containsIsbnPattern(t)) {
+      role = "isbn";
+    } else if (looksLikePriceOrMrp(t) || /\b(?:M\.?R\.?P\.?|Retail\s+Price)\b/i.test(t)) {
+      role = "price";
+    } else if (/\b(?:reprint(?:ed)?|impression)\b/i.test(t)) {
+      role = "reprint";
+    } else if (looksLikeCopyrightOrNoise(t)) {
+      role = "copyright";
+    } else if (looksLikePromotionalSlogan(t)) {
+      role = "slogan";
+    } else if (/^\s*(?:authored\s+by|written\s+by|authors?|by|ஆசிரியர்|எழுதியவர்|நூலாசிரியர்|लेखक)\s*[:\-]?\s*$/iu.test(t)) {
+      role = "author_label_only";
+    } else if (/^\s*(?:authored\s+by|written\s+by|authors?|by|ஆசிரியர்|எழுதியவர்|நூலாசிரியர்|लेखक)\s*[:\s]+/iu.test(t)) {
+      role = "author";
+    } else if (/^\s*(?:edited\s+by|editor[s]?|ed\.?\s*by|compiled\s+by|பதிப்பாசிரியர்|தொகுப்பாளர்|संपादक)\b/iu.test(t)) {
+      role = "editor";
+    } else if (/^\s*(?:translated\s+by|translator[s]?|trans\.?\s*by|மொழிபெயர்ப்பு|अनुवादक)\b/iu.test(t)) {
+      role = "translator";
+    } else if (looksLikeNonAuthorRoleCredit(t)) {
+      role = "other_credit";
+    } else if (/^(?:printed\s+(?:by|at)|distributed\s+by|booksellers?)\b/i.test(t)) {
+      role = "printer_distributor";
+    } else if (
+      /^(?:published\s+by|publishers?\s*:)/i.test(t) ||
+      (INDIC_PUBLISHER_RX.test(t) && t.split(/\s+/).length <= 7)
+    ) {
+      role = "publisher";
+    } else if (
+      /^(?:(?:\d{1,2}(?:st|nd|rd|th)|first|second|third|fourth|fifth|revised|updated|international|indian|student)\s+(?:edition|ed\.?)|ed\.?\s*\d+)$/i.test(
+        t
+      )
+    ) {
+      role = "edition";
+    } else if (/^vol(?:ume)?\.?\s*[-:]?\s*(?:[IVXLCDM]+|\d{1,3})$/i.test(t)) {
+      role = "volume";
+    } else if (
+      /^(?:series\s*:|[A-Z][A-Za-z0-9'’\s\-]{2,55}\s+(?:Outline\s+Series|Book\s+Series|Series))$/i.test(
+        t
+      )
+    ) {
+      role = "series";
+    } else if (KNOWN_PLACES.some((pl) => pl.toLowerCase() === t.toLowerCase())) {
+      role = "place";
+    }
+
+    classified.push({
+      text: t,
+      pageType: page.pageType,
+      confidence: b.confidence,
+      height: b.height,
+      normalizedY: b.normalizedY,
+      relativeSize: rel,
+      role,
+    });
+  }
+
+  for (let i = 0; i < classified.length - 1; i++) {
+    if (classified[i].role === "author_label_only" && classified[i + 1].role === "candidate") {
+      classified[i + 1].role = "author";
+    }
+  }
+
+  return classified;
+}
+
+const BOOK_TITLE_NOUNS_RX =
+  /\b(?:introduction|principles|fundamentals|handbook|guide|manual|textbook|concepts|theory|practice|engineering|mathematics|algebra|calculus|physics|chemistry|biology|programming|algorithms|structures|architecture|networks|systems|database|operating|compilers|learning|intelligence|analytics|economics|management|accounting|history|philosophy|grammar|dictionary|encyclopedia|stories|poems|novel|chronicles|anatomy|physiology|law|constitution|studies|code|hidden|language|design|patterns|refactoring|clean|effective|modern|complete|essentials|elements|art|craft|science|world|life|journey|biography|war|peace|india|tamil|hindi)\b/i;
+
+const TITLE_CONNECTORS_RX = /\b(?:of|the|and|for|to|in|with|on|at|from|into|a|an)\b/i;
+
+function scoreAuthorVsTitleLikelihood(line: ClassifiedLine): {
+  authorScore: number;
+  titleScore: number;
+} {
+  const t = line.text.trim();
+  const words = t.split(/\s+/).filter(Boolean);
+  let authorScore = 0;
+  let titleScore = 0;
+
+  const isPartOrSubheading =
+    /^(?:part(?=\s|:|$|\d)|பாகம்(?=\s|:|$|\d)|भाग(?=\s|:|$|\d)|section(?=\s|:|$|\d)|chapter(?=\s|:|$|\d)|book(?=\s|:|$|\d)|sub-?title(?=\s|:|$))/iu.test(
+      t
+    );
+
+  if (!isPartOrSubheading && (t.includes(":") || /\s[-–—]\s/.test(t))) {
+    titleScore += 45;
+  }
+  if (isPartOrSubheading) {
+    titleScore -= 25;
+  }
+
+  if (BOOK_TITLE_NOUNS_RX.test(t)) {
+    titleScore += 40;
+  }
+
+  if (TITLE_CONNECTORS_RX.test(t) && !/,\s*[^,]+,\s*/.test(t) && !/\b(?:Dr|Prof)\.?\b/i.test(t)) {
+    titleScore += 22;
+  }
+
+  if (words.length >= 4 && !t.includes(",") && !isPartOrSubheading) {
+    titleScore += 18;
+  }
+
+  if (/[\u0B80-\u0BFF\u0900-\u097F]/.test(t) && !isPartOrSubheading) {
+    titleScore += 16;
+  }
+
+  if (line.relativeSize >= 1.2) {
+    titleScore += 8;
+  }
+
+  if (line.normalizedY >= 0.22 && line.normalizedY <= 0.72) {
+    titleScore += 10;
+  }
+
+  if (/^(?:Dr|Prof|Sri|Smt|Mr|Mrs|Ms|Sir|Rev|Er|Col|Gen)\.?\s+/i.test(t)) {
+    authorScore += 55;
+  }
+  if (/\b(?:[A-Z]\.\s*){1,3}[A-Z][a-z]{2,}\b/.test(t) || /\b(?:[A-Z]\.\s*){1,3}[A-Z]{2,}\b/.test(t)) {
+    authorScore += 50;
+  }
+  if (
+    t.includes(",") &&
+    words.length >= 2 &&
+    words.length <= 10 &&
+    !BOOK_TITLE_NOUNS_RX.test(t) &&
+    !TITLE_CONNECTORS_RX.test(t)
+  ) {
+    authorScore += 42;
+  }
+
+  const hasIndicScript = /[\u0B80-\u0BFF\u0900-\u097F]/.test(t);
+  const isAllTitleOrUpperWords =
+    !hasIndicScript &&
+    words.length >= 2 &&
+    words.length <= 3 &&
+    words.every((w) => /^[A-Z][A-Za-z.'-]*$/.test(w));
+
+  if (isAllTitleOrUpperWords && !BOOK_TITLE_NOUNS_RX.test(t) && !TITLE_CONNECTORS_RX.test(t)) {
+    if (line.normalizedY < 0.25 || line.normalizedY > 0.7) {
+      authorScore += 32;
+    } else {
+      authorScore += 14;
+    }
+  }
+
+  return { authorScore, titleScore };
+}
+
+function splitAuthorNames(raw: string): string[] {
+  return raw
+    .split(/,|;|\s+&\s+|\s+and\s+/i)
+    .map((s) => stripAuthorIndicatorPrefix(s).trim())
+    .filter((s) => s.length >= 2 && s.length <= 80);
+}
+
+function effectiveSourcePage(pages: OcrPageInput[]): OcrPageType {
+  return (
+    pages.find((p) => p.pageType === "title_page")?.pageType ??
+    pages.find((p) => p.pageType === "front_cover")?.pageType ??
+    pages[0]?.pageType ??
+    "front_cover"
+  );
+}
+
+function extractSemanticTitleAuthorsAndRoles(pages: OcrPageInput[]): {
   title?: OcrFieldResult;
   subtitle?: OcrFieldResult;
   authors: string[];
+  editors: string[];
+  translators: string[];
+  seriesName?: OcrFieldResult;
   authorsConfidence?: OcrConfidenceLevel;
+  ambiguousTitleAuthor: boolean;
 } {
   const primaryPages = [
     ...pages.filter((p) => p.pageType === "title_page"),
@@ -253,81 +549,192 @@ function extractTitleSubtitleAndAuthors(pages: OcrPageInput[]): {
     ...pages.filter((p) => p.pageType === "copyright_page"),
   ];
 
-  let title: OcrFieldResult | undefined;
-  let subtitle: OcrFieldResult | undefined;
-  let authors: string[] = [];
+  const effectivePages = primaryPages.length > 0 ? primaryPages : pages;
+
+  const explicitAuthors: string[] = [];
+  const editors: string[] = [];
+  const translators: string[] = [];
+  let seriesName: OcrFieldResult | undefined;
   let authorsConfidence: OcrConfidenceLevel | undefined;
 
-  for (const page of primaryPages) {
-    const lines = page.text
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(
-        (l) =>
-          l.length >= 2 &&
-          !/^(?:ISBN|copyright|©|all rights reserved|www\.|http)/i.test(l) &&
-          !/^\d+$/.test(l)
-      );
+  let chosenTitle: OcrFieldResult | undefined;
+  let chosenSubtitle: OcrFieldResult | undefined;
+  const inferredCoverAuthors: string[] = [];
+  let ambiguousTitleAuthor = false;
 
-    if (!title && lines.length > 0) {
-      const firstLine = lines[0];
-      const colonIdx = firstLine.indexOf(":");
-      if (colonIdx > 3 && colonIdx < firstLine.length - 3) {
-        title = {
-          value: firstLine.slice(0, colonIdx).trim(),
-          confidence: toConfidenceLevel(page.confidence),
+  for (const page of effectivePages) {
+    const classified = buildClassifiedLines(page);
+
+    for (const line of classified) {
+      if (line.role === "author") {
+        const cleaned = splitAuthorNames(line.text);
+        explicitAuthors.push(...cleaned);
+        authorsConfidence = authorsConfidence ?? toConfidenceLevel(line.confidence);
+      } else if (line.role === "editor") {
+        editors.push(...splitAuthorNames(stripNonAuthorIndicatorPrefix(line.text)));
+      } else if (line.role === "translator") {
+        translators.push(...splitAuthorNames(stripNonAuthorIndicatorPrefix(line.text)));
+      } else if (line.role === "series" && !seriesName) {
+        seriesName = {
+          value: line.text.replace(/^series\s*:\s*/i, "").trim(),
+          confidence: toConfidenceLevel(line.confidence, -5),
           sourcePage: page.pageType,
-        };
-        subtitle = {
-          value: firstLine.slice(colonIdx + 1).trim(),
-          confidence: toConfidenceLevel(page.confidence, -5),
-          sourcePage: page.pageType,
-        };
-      } else {
-        title = {
-          value: firstLine,
-          confidence: toConfidenceLevel(page.confidence),
-          sourcePage: page.pageType,
+          originalOcrText: line.text,
+          evidence: "Series line detected",
         };
       }
     }
 
-    if (authors.length === 0) {
-      const byMatch = page.text.match(
-        /(?:^|\n)\s*(?:By|Author[s]?|Edited\s+by|ஆசிரியர்|लेखक|संपादक)\s*[:\s]+([^\n\r]{3,120})/iu
-      );
-      if (byMatch?.[1]) {
-        authors = normalizeTextList(
-          byMatch[1]
-            .split(/,|&|\band\b/i)
-            .map((s) => s.trim())
-            .filter((s) => s.length >= 2 && s.length <= 60)
+    if (
+      !chosenTitle &&
+      (page.pageType === "title_page" ||
+        page.pageType === "front_cover" ||
+        primaryPages.length === 0)
+    ) {
+      const candidates = classified.filter((l) => l.role === "candidate");
+      if (candidates.length === 1) {
+        const only = candidates[0];
+        const split = splitTitleAndSubtitle(only.text);
+        chosenTitle = {
+          value: split.title,
+          confidence: toConfidenceLevel(only.confidence),
+          sourcePage: page.pageType,
+          originalOcrText: only.text,
+          evidence: `Primary candidate on ${page.pageType.replace(/_/g, " ")}`,
+        };
+        if (split.subtitle) {
+          chosenSubtitle = {
+            value: split.subtitle,
+            confidence: toConfidenceLevel(only.confidence, -5),
+            sourcePage: page.pageType,
+            originalOcrText: only.text,
+            evidence: "Subtitle separated at colon",
+          };
+        }
+      } else if (candidates.length >= 2) {
+        const scored = candidates.map((c, idx) => ({
+          line: c,
+          idx,
+          ...scoreAuthorVsTitleLikelihood(c),
+        }));
+
+        const bestTitleRanked = [...scored].sort(
+          (a, b) => b.titleScore - b.authorScore - (a.titleScore - a.authorScore)
         );
-        authorsConfidence = toConfidenceLevel(page.confidence);
-      } else if (lines.length >= 2) {
-        const candidateLine = lines.find(
-          (l, idx) =>
-            idx > 0 &&
-            idx <= 3 &&
-            /^[A-Z][\p{L}.\s]+(?:,\s*[A-Z][\p{L}.\s]+)*$/u.test(l) &&
-            !/(Edition|Press|Publishing|Publishers|University|India|Delhi|London|New York)/i.test(l)
-        );
-        if (candidateLine) {
-          authors = normalizeTextList(
-            candidateLine
-              .split(/,|&|\band\b/i)
-              .map((s) => s.trim())
-              .filter((s) => s.length >= 3)
-          );
-          authorsConfidence = toConfidenceLevel(page.confidence, -12);
+        const topPick = bestTitleRanked[0];
+
+        if (explicitAuthors.length === 0) {
+          const authorCandidates = scored
+            .filter(
+              (s) =>
+                s.idx !== topPick.idx &&
+                s.authorScore >= 25 &&
+                s.authorScore > s.titleScore
+            )
+            .sort((a, b) => a.idx - b.idx);
+          if (authorCandidates.length > 0) {
+            inferredCoverAuthors.push(...authorCandidates.map((s) => s.line.text));
+          } else if (
+            topPick.titleScore <= 15 &&
+            scored.some((s) => s.idx !== topPick.idx && s.authorScore >= 14)
+          ) {
+            ambiguousTitleAuthor = true;
+          }
+        }
+
+        let rawTitleText = topPick.line.text;
+        let rawSubtitleText: string | null = null;
+        const nextCandidate = scored.find((s) => s.idx === topPick.idx + 1);
+        if (
+          nextCandidate &&
+          nextCandidate.authorScore < 25 &&
+          nextCandidate.line.role === "candidate"
+        ) {
+          const nextIsSubheading =
+            /^(?:part(?=\s|:|$|\d)|பாகம்(?=\s|:|$|\d)|भाग(?=\s|:|$|\d)|section(?=\s|:|$|\d)|chapter(?=\s|:|$|\d)|book(?=\s|:|$|\d)|sub-?title(?=\s|:|$))/iu.test(
+              nextCandidate.line.text.trim()
+            );
+          const sizeRatio = nextCandidate.line.height / Math.max(1, topPick.line.height);
+          if (
+            !nextIsSubheading &&
+            sizeRatio >= 0.85 &&
+            sizeRatio <= 1.18 &&
+            !rawTitleText.includes(":") &&
+            !nextCandidate.line.text.includes(":") &&
+            nextCandidate.line.text.length <= 60
+          ) {
+            rawTitleText = `${rawTitleText} ${nextCandidate.line.text}`;
+          } else if (
+            nextIsSubheading ||
+            (sizeRatio < 0.85 && nextCandidate.titleScore >= 10)
+          ) {
+            rawSubtitleText = nextCandidate.line.text;
+          }
+        }
+
+        const split = splitTitleAndSubtitle(rawTitleText, rawSubtitleText);
+        chosenTitle = {
+          value: split.title,
+          confidence: ambiguousTitleAuthor
+            ? "low"
+            : toConfidenceLevel(topPick.line.confidence, topPick.titleScore >= 35 ? 0 : -10),
+          sourcePage: page.pageType,
+          originalOcrText: rawTitleText,
+          evidence: `Semantic layout classification on ${page.pageType.replace(/_/g, " ")}`,
+        };
+        if (split.subtitle) {
+          chosenSubtitle = {
+            value: split.subtitle,
+            confidence: toConfidenceLevel(topPick.line.confidence, -5),
+            sourcePage: page.pageType,
+            originalOcrText: rawSubtitleText ?? rawTitleText,
+            evidence: rawSubtitleText
+              ? "Secondary smaller title-zone line"
+              : "Subtitle separated from title",
+          };
         }
       }
     }
-
-    if (title && authors.length > 0) break;
   }
 
-  return { title, subtitle, authors, authorsConfidence };
+  if (explicitAuthors.length === 0 && inferredCoverAuthors.length > 0) {
+    for (const rawAuthor of inferredCoverAuthors) {
+      explicitAuthors.push(...splitAuthorNames(rawAuthor));
+    }
+    authorsConfidence = authorsConfidence ?? "medium";
+  }
+
+  if (explicitAuthors.length === 0) {
+    for (const page of effectivePages) {
+      const byMatch = page.text.match(
+        /(?:^|\n)\s*(?:Authored\s+by|Written\s+by|Author[s]?|By|ஆசிரியர்|எழுதியவர்|लेखक)\s*[:\s]+([^\n\r]{2,120})/iu
+      );
+      if (byMatch?.[1]) {
+        explicitAuthors.push(...splitAuthorNames(byMatch[1]));
+        authorsConfidence = toConfidenceLevel(page.confidence);
+        break;
+      }
+    }
+  }
+
+  const sanitizedAuthors = sanitizeAuthorCandidates(explicitAuthors);
+  const sanitizedEditors = normalizeTextList(editors);
+  const sanitizedTranslators = normalizeTextList(translators);
+
+  if (ambiguousTitleAuthor) {
+    authorsConfidence = "low";
+  }
+
+  return {
+    title: chosenTitle,
+    subtitle: chosenSubtitle,
+    authors: sanitizedAuthors.authors,
+    editors: sanitizedEditors,
+    translators: sanitizedTranslators,
+    seriesName,
+    authorsConfidence,
+    ambiguousTitleAuthor,
+  };
 }
 
 function extractPrintedMrp(pages: OcrPageInput[]): string | null {
@@ -373,6 +780,8 @@ function extractInvoiceFields(pages: OcrPageInput[]): {
           value: Number(priceMatch[1]).toFixed(2),
           confidence: toConfidenceLevel(page.confidence, -8),
           sourcePage: "purchase_invoice",
+          originalOcrText: priceMatch[0],
+          evidence: "Purchase invoice net/unit price",
         };
       }
     }
@@ -386,6 +795,8 @@ function extractInvoiceFields(pages: OcrPageInput[]): {
           value: billMatch[1].trim(),
           confidence: toConfidenceLevel(page.confidence),
           sourcePage: "purchase_invoice",
+          originalOcrText: billMatch[0],
+          evidence: "Purchase invoice number",
         };
       }
     }
@@ -400,6 +811,8 @@ function extractInvoiceFields(pages: OcrPageInput[]): {
           value: normalized,
           confidence: toConfidenceLevel(page.confidence),
           sourcePage: "purchase_invoice",
+          originalOcrText: dateMatch?.[0],
+          evidence: "Purchase invoice date",
         };
       }
     }
@@ -423,7 +836,9 @@ function extractSubjectsAndKeywords(pages: OcrPageInput[]): {
   let conf = 75;
 
   for (const page of ordered) {
-    const cipMatches = page.text.matchAll(/\b\d+\.\s+([A-Z][A-Za-z0-9\s(),\-]{3,60}?)(?=\s+\d+\.|\r?\n|$)/g);
+    const cipMatches = page.text.matchAll(
+      /\b\d+\.\s+([A-Z][A-Za-z0-9\s(),\-]{3,60}?)(?=\s+\d+\.|\r?\n|$)/g
+    );
     for (const m of cipMatches) {
       if (m[1]) {
         collected.push(m[1].trim());
@@ -452,6 +867,8 @@ function extractSubjectsAndKeywords(pages: OcrPageInput[]): {
           value: deduped[0],
           confidence: toConfidenceLevel(conf, -5),
           sourcePage,
+          originalOcrText: deduped[0],
+          evidence: `Subject/CIP heading from ${sourcePage.replace(/_/g, " ")}`,
         }
       : undefined,
     keywords: deduped,
@@ -459,8 +876,33 @@ function extractSubjectsAndKeywords(pages: OcrPageInput[]): {
 }
 
 /**
- * Parses extracted OCR text from one or more photographed book pages into structured fields.
- * Never fabricates missing data and strictly separates printed cover MRP from actual invoice price.
+ * Formats bounding-box & visual hierarchy summary for downstream AI Vision calls
+ * so Gemini/OpenAI receive font-size & vertical-position context alongside images.
+ */
+export function formatOcrLayoutHint(pages: OcrPageInput[]): string {
+  const sections: string[] = [];
+  for (const p of pages) {
+    const header = `[${p.pageType.toUpperCase()} | OCR avg conf ${Math.round(p.confidence)}%]`;
+    if (p.lines && p.lines.length > 0) {
+      const imgH = p.imageHeight && p.imageHeight > 0 ? p.imageHeight : 1000;
+      const lineStrs = p.lines.slice(0, 35).map((ln) => {
+        const yPct = ln.bbox ? Math.round((ln.bbox.y0 / imgH) * 100) : null;
+        const hPx = ln.height ?? (ln.bbox ? Math.round(ln.bbox.y1 - ln.bbox.y0) : null);
+        const posLabel =
+          yPct !== null ? (yPct < 28 ? "top" : yPct > 70 ? "bottom" : "middle") : "unknown";
+        return `  - "${ln.text.trim()}" [region=${posLabel}${yPct !== null ? ` y=${yPct}%` : ""}${hPx !== null ? ` h=${hPx}px` : ""}]`;
+      });
+      sections.push(`${header}\n${lineStrs.join("\n")}`);
+    } else {
+      sections.push(`${header}\n${p.text.trim()}`);
+    }
+  }
+  return sections.join("\n\n");
+}
+
+/**
+ * Parses extracted OCR text (and optional bounding boxes) from photographed book pages
+ * using semantic & visual-hierarchy classification rather than assuming lines[0] is Title.
  */
 export function parseOcrBookPages(pages: OcrPageInput[]): OcrExtractionResult {
   const combinedText = pages
@@ -481,6 +923,8 @@ export function parseOcrBookPages(pages: OcrPageInput[]): OcrExtractionResult {
         value: found.isbn13,
         confidence: toConfidenceLevel(p.confidence, 5),
         sourcePage: p.pageType,
+        originalOcrText: found.isbn13,
+        evidence: `Validated ISBN-13 checksum from ${p.pageType.replace(/_/g, " ")}`,
       };
     }
     if (!isbn10 && found.isbn10) {
@@ -488,12 +932,22 @@ export function parseOcrBookPages(pages: OcrPageInput[]): OcrExtractionResult {
         value: found.isbn10,
         confidence: toConfidenceLevel(p.confidence, 5),
         sourcePage: p.pageType,
+        originalOcrText: found.isbn10,
+        evidence: `Validated ISBN-10 checksum from ${p.pageType.replace(/_/g, " ")}`,
       };
     }
     if (isbn13 && isbn10) break;
   }
 
-  const { title, subtitle, authors, authorsConfidence } = extractTitleSubtitleAndAuthors(pages);
+  const {
+    title,
+    subtitle,
+    authors,
+    editors,
+    translators,
+    seriesName: lineSeries,
+    authorsConfidence,
+  } = extractSemanticTitleAuthorsAndRoles(pages);
   const { publisherName, publisherPlace } = extractPublisherAndPlace(pages);
   const pageCount = extractPageCount(pages);
   const { subjectName, keywords } = extractSubjectsAndKeywords(pages);
@@ -507,18 +961,31 @@ export function parseOcrBookPages(pages: OcrPageInput[]): OcrExtractionResult {
   ];
 
   let publisherYear: OcrFieldResult | undefined;
+  let reprintYear: OcrFieldResult | undefined;
   let edition: OcrFieldResult | undefined;
   let volume: OcrFieldResult | undefined;
+  let seriesName: OcrFieldResult | undefined = lineSeries;
   let callNumber: OcrFieldResult | undefined;
 
   for (const p of copyrightFirst) {
-    if (!publisherYear) {
-      const y = extractYearFromCopyright(p.text);
-      if (y) {
+    if (!publisherYear || !reprintYear) {
+      const years = parseEditionAndReprintYears(p.text);
+      if (!publisherYear && years.publicationYear) {
         publisherYear = {
-          value: y,
+          value: years.publicationYear,
           confidence: toConfidenceLevel(p.confidence),
           sourcePage: p.pageType,
+          originalOcrText: years.publicationYear,
+          evidence: `Edition/copyright year from ${p.pageType.replace(/_/g, " ")}`,
+        };
+      }
+      if (!reprintYear && years.reprintYear) {
+        reprintYear = {
+          value: years.reprintYear,
+          confidence: toConfidenceLevel(p.confidence),
+          sourcePage: p.pageType,
+          originalOcrText: years.reprintYear,
+          evidence: `Reprint/impression year kept separate from edition year`,
         };
       }
     }
@@ -529,6 +996,8 @@ export function parseOcrBookPages(pages: OcrPageInput[]): OcrExtractionResult {
           value: ed,
           confidence: toConfidenceLevel(p.confidence),
           sourcePage: p.pageType,
+          originalOcrText: ed,
+          evidence: `Edition statement on ${p.pageType.replace(/_/g, " ")}`,
         };
       }
     }
@@ -539,6 +1008,20 @@ export function parseOcrBookPages(pages: OcrPageInput[]): OcrExtractionResult {
           value: vol,
           confidence: toConfidenceLevel(p.confidence),
           sourcePage: p.pageType,
+          originalOcrText: vol,
+          evidence: `Volume indicator on ${p.pageType.replace(/_/g, " ")}`,
+        };
+      }
+    }
+    if (!seriesName) {
+      const sr = extractSeries(p.text);
+      if (sr) {
+        seriesName = {
+          value: sr,
+          confidence: toConfidenceLevel(p.confidence, -5),
+          sourcePage: p.pageType,
+          originalOcrText: sr,
+          evidence: `Series label on ${p.pageType.replace(/_/g, " ")}`,
         };
       }
     }
@@ -546,6 +1029,10 @@ export function parseOcrBookPages(pages: OcrPageInput[]): OcrExtractionResult {
       callNumber = extractCallNumber(p.text, p.pageType, p.confidence);
     }
   }
+
+  const finalAuthors = sanitizeAuthorCandidates(authors, {
+    publisherName: publisherName?.value ?? null,
+  }).authors;
 
   const lowConfidenceFields: string[] = [];
   if (title?.confidence === "low") lowConfidenceFields.push("title");
@@ -560,32 +1047,90 @@ export function parseOcrBookPages(pages: OcrPageInput[]): OcrExtractionResult {
   if (callNumber?.confidence === "low") lowConfidenceFields.push("call_number");
   if (invoicePrice?.confidence === "low") lowConfidenceFields.push("price");
 
+  const fieldEvidence: Record<
+    string,
+    {
+      originalOcrText?: string;
+      sourcePage?: OcrPageType;
+      evidence?: string;
+      status?: FieldVerificationLabel;
+    }
+  > = {};
+
+  const recordEv = (key: string, field?: OcrFieldResult) => {
+    if (!field?.value) return;
+    fieldEvidence[key] = {
+      originalOcrText: field.originalOcrText ?? field.value,
+      sourcePage: field.sourcePage,
+      evidence: field.evidence,
+      status: field.confidence === "low" ? "Needs review" : "Extracted from image",
+    };
+  };
+
+  recordEv("title", title);
+  recordEv("subtitle", subtitle);
+  if (finalAuthors.length > 0) {
+    fieldEvidence.authors = {
+      originalOcrText: finalAuthors.join(", "),
+      sourcePage: title?.sourcePage ?? effectiveSourcePage(pages),
+      evidence: "Identified via author indicator or cover layout separation",
+      status: authorsConfidence === "low" ? "Needs review" : "Extracted from image",
+    };
+  }
+  recordEv("isbn_13", isbn13);
+  recordEv("publisher_name", publisherName);
+  recordEv("publisher_year", publisherYear);
+  recordEv("publisher_place", publisherPlace);
+  recordEv("edition", edition);
+  recordEv("volume", volume);
+  recordEv("page_count", pageCount);
+  recordEv("call_number", callNumber);
+  recordEv("subjects", subjectName);
+
+  const missingFields: string[] = [];
+  if (!title?.value) missingFields.push("title");
+  if (finalAuthors.length === 0) missingFields.push("authors");
+  if (!isbn13?.value) missingFields.push("isbn13");
+  if (!publisherName?.value) missingFields.push("publisherName");
+  if (!publisherYear?.value) missingFields.push("publisherYear");
+  if (!pageCount?.value) missingFields.push("pageCount");
+
+  const detectedLang = detectScriptLanguage(title?.value ?? combinedText);
+
   return {
     rawTextByPage: pages,
     combinedText,
     title,
     subtitle,
-    authors,
+    authors: finalAuthors,
+    editors,
+    translators,
     authorsConfidence,
     isbn13,
     isbn10,
     publisherName,
     publisherYear,
+    reprintYear,
     publisherPlace,
     edition,
     volume,
+    seriesName,
     pageCount,
     callNumber,
     subjectName,
     keywords,
+    language: detectedLang,
     detectedMrp,
     invoicePrice,
     billNumber,
     billDate,
     lowConfidenceFields,
+    missingFields,
+    fieldEvidence,
+    extractionVersion: METADATA_EXTRACTION_VERSION,
     engine: "tesseract",
     suggestedTitleQuery: title?.value ?? "",
-    suggestedAuthorQuery: authors[0] ?? "",
+    suggestedAuthorQuery: finalAuthors[0] ?? "",
   };
 }
 
@@ -595,11 +1140,15 @@ export function ocrExtractionToNormalizedMetadata(
   const sourceTag =
     extraction.engine === "gemini_vision"
       ? "gemini_vision"
-      : extraction.engine === "tesseract+gemini"
-        ? "ocr_merged"
-        : "ocr";
+      : extraction.engine === "openai_vision"
+        ? "openai_vision"
+        : extraction.engine === "tesseract+gemini" ||
+            extraction.engine === "tesseract+openai" ||
+            extraction.engine === "tesseract+vision"
+          ? "ocr_merged"
+          : "ocr";
 
-  const fieldSources: Record<string, "ocr" | "gemini_vision" | "ocr_merged"> = {};
+  const fieldSources: Record<string, "ocr" | "gemini_vision" | "openai_vision" | "ocr_merged"> = {};
   if (extraction.title?.value) fieldSources.title = sourceTag;
   if (extraction.subtitle?.value) fieldSources.subtitle = sourceTag;
   if (extraction.authors.length > 0) fieldSources.authors = sourceTag;
@@ -618,20 +1167,25 @@ export function ocrExtractionToNormalizedMetadata(
     title: extraction.title?.value ?? "",
     subtitle: extraction.subtitle?.value ?? null,
     authors: extraction.authors ?? [],
+    editors: extraction.editors,
+    translators: extraction.translators,
     page_count: extraction.pageCount?.value ? Number(extraction.pageCount.value) : null,
     edition: extraction.edition?.value ?? null,
     volume: extraction.volume?.value ?? null,
+    series_name: extraction.seriesName?.value ?? null,
     publisher_name: extraction.publisherName?.value ?? null,
     publisher_year: extraction.publisherYear?.value ?? null,
+    reprint_year: extraction.reprintYear?.value ?? null,
     publisher_place: extraction.publisherPlace?.value ?? null,
     subjects: extraction.subjectName?.value ? [extraction.subjectName.value] : [],
     keywords: extraction.keywords ?? [],
     description: null,
-    language: null,
+    language: extraction.language ?? null,
     cover_url: null,
     metadata_source: sourceTag,
     field_sources: fieldSources,
     conflicts: [],
     lowConfidenceFields: extraction.lowConfidenceFields,
+    extractionVersion: extraction.extractionVersion ?? METADATA_EXTRACTION_VERSION,
   };
 }

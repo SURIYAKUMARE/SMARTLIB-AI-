@@ -39,6 +39,7 @@ import type {
   DiscoveryStageStatus,
   ExcelBookEntry,
   FieldProvenance,
+  FieldVerificationLabel,
   LibrarySettings,
   LookupStatus,
   MetadataConflict,
@@ -51,6 +52,7 @@ import type {
   SecondarySearchCandidate,
   SessionDefaultsConfig,
   SourceReference,
+  TwoPassVerificationReport,
   VerificationStatus,
 } from "@/types";
 
@@ -162,6 +164,10 @@ export function ScanBookWorkspace({
   );
   const [isbn10, setIsbn10] = React.useState<string | null>(null);
   const [extraAuthors, setExtraAuthors] = React.useState<string[]>([]);
+  const [editors, setEditors] = React.useState<string[]>([]);
+  const [translators, setTranslators] = React.useState<string[]>([]);
+  const [seriesName, setSeriesName] = React.useState<string | null>(null);
+  const [reprintYear, setReprintYear] = React.useState<string | null>(null);
   const [description, setDescription] = React.useState<string | null>(null);
   const [language, setLanguage] = React.useState<string | null>(null);
   const [coverUrl, setCoverUrl] = React.useState<string | null>(null);
@@ -172,6 +178,43 @@ export function ScanBookWorkspace({
   const [fieldProvenance, setFieldProvenance] = React.useState<
     Record<string, FieldProvenance>
   >({});
+  const [fieldEvidence, setFieldEvidence] = React.useState<
+    Record<
+      string,
+      {
+        originalOcrText?: string;
+        sourcePage?: OcrPageType;
+        evidence?: string;
+        status?: FieldVerificationLabel;
+      }
+    >
+  >({});
+  const [verificationReport, setVerificationReport] =
+    React.useState<TwoPassVerificationReport | null>(null);
+  const [manuallyEditedFields, setManuallyEditedFields] = React.useState<
+    Set<keyof ExcelBookEntry>
+  >(() => new Set());
+  const [initialAiBaseline, setInitialAiBaseline] = React.useState<{
+    title?: string | null;
+    subtitle?: string | null;
+    authors?: string[];
+    publisherName?: string | null;
+    publisherYear?: string | null;
+    publisherPlace?: string | null;
+    edition?: string | null;
+    volume?: string | null;
+    pageCount?: number | string | null;
+    isbn13?: string | null;
+    subjects?: string[];
+    keywords?: string[];
+    source?: string | null;
+  } | null>(null);
+  const [lastOcrTextHint, setLastOcrTextHint] = React.useState<string>("");
+  const [reanalyzePhotoPulse, setReanalyzePhotoPulse] = React.useState(0);
+  const [reanalyzingBook, setReanalyzingBook] = React.useState(false);
+  const [verifyingTitleAuthors, setVerifyingTitleAuthors] = React.useState(false);
+  const [pendingReanalyzePrompt, setPendingReanalyzePrompt] = React.useState(false);
+  const preserveEditedNextRef = React.useRef(false);
   const [sourceReferences, setSourceReferences] = React.useState<SourceReference[]>([]);
   const [discoveryMethod, setDiscoveryMethod] = React.useState<string | null>(null);
   const [discoveryStages, setDiscoveryStages] = React.useState<DiscoveryStageStatus[]>([]);
@@ -237,6 +280,9 @@ export function ScanBookWorkspace({
         existingCopies?: number;
       }
     ) => {
+      const preserveManual = preserveEditedNextRef.current;
+      preserveEditedNextRef.current = false;
+
       const base = applySessionDefaults(
         createEmptyExcelBookEntry(accessionNumber.trim(), settings.default_timezone),
         settings,
@@ -260,9 +306,46 @@ export function ScanBookWorkspace({
       base.subjectName = meta.subjects?.[0] ?? "";
       base.keyword = (meta.keywords?.length ? meta.keywords : meta.subjects ?? []).join(", ");
 
-      setEntry(base);
+      setEntry((prev) => {
+        if (!preserveManual || manuallyEditedFields.size === 0) return base;
+        const next = { ...base } as unknown as Record<string, unknown>;
+        const prevRec = prev as unknown as Record<string, unknown>;
+        for (const k of manuallyEditedFields) {
+          if (String(prev[k] ?? "").trim()) {
+            next[k] = prevRec[k];
+          }
+        }
+        return next as unknown as ExcelBookEntry;
+      });
+      if (!preserveManual) {
+        setManuallyEditedFields(new Set());
+      }
+      setInitialAiBaseline((prev) =>
+        preserveManual && prev
+          ? prev
+          : {
+              title: base.title || null,
+              subtitle: base.subTitle || null,
+              authors: meta.authors ?? [],
+              publisherName: base.publisherName || null,
+              publisherYear: base.publisherYear || null,
+              publisherPlace: base.publisherPlace || null,
+              edition: base.edition || null,
+              volume: base.volume || null,
+              pageCount: meta.page_count ?? null,
+              isbn13: base.isbn13 || null,
+              subjects: meta.subjects ?? [],
+              keywords: meta.keywords ?? [],
+              source: meta.metadata_source,
+            }
+      );
+
       setIsbn10(meta.isbn_10 ?? null);
       setExtraAuthors(meta.authors?.slice(3) ?? []);
+      setEditors((prev) => (meta.editors?.length ? meta.editors : prev));
+      setTranslators((prev) => (meta.translators?.length ? meta.translators : prev));
+      setSeriesName((prev) => meta.series_name ?? prev);
+      setReprintYear((prev) => meta.reprint_year ?? prev);
       setDescription(meta.description ?? null);
       setLanguage(meta.language ?? null);
       setCoverUrl(meta.cover_url ?? null);
@@ -291,7 +374,7 @@ export function ScanBookWorkspace({
       setFormErrors({});
       setShowForm(true);
     },
-    [accessionNumber, notFoundState?.lookupStatus, sessionDefaults, settings]
+    [accessionNumber, manuallyEditedFields, notFoundState?.lookupStatus, sessionDefaults, settings]
   );
 
   React.useEffect(() => {
@@ -351,8 +434,23 @@ export function ScanBookWorkspace({
   const handleSelectOnlineCandidate = React.useCallback(
     (candidate: SecondarySearchCandidate, extraction: OcrExtractionResult | null) => {
       const ocrMeta = extraction ? ocrExtractionToNormalizedMetadata(extraction) : null;
+      // Verified online catalogue record takes precedence over raw OCR; physical vision/copyright fills gaps.
       const merged =
-        mergeMultipleMetadata([ocrMeta, candidate.metadata]) ?? candidate.metadata;
+        mergeMultipleMetadata([candidate.metadata, ocrMeta]) ?? candidate.metadata;
+
+      if (extraction?.combinedText) {
+        setLastOcrTextHint(extraction.combinedText);
+      }
+      if (extraction?.fieldEvidence) {
+        setFieldEvidence(extraction.fieldEvidence);
+      }
+      if (extraction?.verificationReport) {
+        setVerificationReport(extraction.verificationReport);
+      }
+      if (extraction?.editors?.length) setEditors(extraction.editors);
+      if (extraction?.translators?.length) setTranslators(extraction.translators);
+      if (extraction?.seriesName?.value) setSeriesName(extraction.seriesName.value);
+      if (extraction?.reprintYear?.value) setReprintYear(extraction.reprintYear.value);
 
       if (candidate.metadata.sourceUrls?.length) {
         setSourceReferences((prev) => [...prev, ...candidate.metadata.sourceUrls!]);
@@ -394,15 +492,30 @@ export function ScanBookWorkspace({
 
   const handleApplyOcrExtraction = React.useCallback(
     (extraction: OcrExtractionResult) => {
+      const preserveManual = preserveEditedNextRef.current;
+      preserveEditedNextRef.current = false;
+
       const ocrMeta = ocrExtractionToNormalizedMetadata(extraction);
       const existingMeta = lastMetadata;
       const merged = mergeMultipleMetadata([existingMeta, ocrMeta]) ?? ocrMeta;
       const ocrTag: MetadataSource =
         extraction.engine === "gemini_vision"
           ? "gemini_vision"
-          : extraction.engine === "tesseract+gemini"
-            ? "ocr_merged"
-            : "ocr";
+          : extraction.engine === "openai_vision"
+            ? "openai_vision"
+            : extraction.engine === "tesseract+gemini" ||
+                extraction.engine === "tesseract+openai" ||
+                extraction.engine === "tesseract+vision"
+              ? "ocr_merged"
+              : "ocr";
+
+      if (extraction.combinedText) setLastOcrTextHint(extraction.combinedText);
+      if (extraction.fieldEvidence) setFieldEvidence(extraction.fieldEvidence);
+      if (extraction.verificationReport) setVerificationReport(extraction.verificationReport);
+      if (extraction.editors?.length) setEditors(extraction.editors);
+      if (extraction.translators?.length) setTranslators(extraction.translators);
+      if (extraction.seriesName?.value) setSeriesName(extraction.seriesName.value);
+      if (extraction.reprintYear?.value) setReprintYear(extraction.reprintYear.value);
 
       const nextSources: Record<string, MetadataSource | "manual"> = {
         ...fieldSources,
@@ -436,29 +549,61 @@ export function ScanBookWorkspace({
       if (extraction.billNumber?.value) nextSources.bill_number = ocrTag;
       if (extraction.billDate?.value) nextSources.bill_date = ocrTag;
 
-      setEntry((prev) => ({
-        ...prev,
-        accessionNumber: prev.accessionNumber || accessionNumber.trim(),
-        title: merged.title || prev.title,
-        subTitle: merged.subtitle || prev.subTitle,
-        author1: merged.authors?.[0] || prev.author1,
-        auth2: merged.authors?.[1] || prev.auth2,
-        auth3: merged.authors?.[2] || prev.auth3,
-        callNumber: extraction.callNumber?.value || prev.callNumber,
-        page: merged.page_count ? String(merged.page_count) : prev.page,
-        // Never treat printed cover MRP as purchase price; only accept Purchase Invoice price
-        price: extraction.invoicePrice?.value || prev.price,
-        edition: merged.edition || prev.edition,
-        volume: merged.volume || prev.volume,
-        isbn13: resolvedIsbn13,
-        publisherName: merged.publisher_name || prev.publisherName,
-        publisherYear: merged.publisher_year || prev.publisherYear,
-        publisherPlace: merged.publisher_place || prev.publisherPlace,
-        subjectName: merged.subjects?.[0] || prev.subjectName,
-        keyword: merged.keywords?.length ? merged.keywords.join(", ") : prev.keyword,
-        billNumber: extraction.billNumber?.value || prev.billNumber,
-        billDate: extraction.billDate?.value || prev.billDate,
-      }));
+      setEntry((prev) => {
+        const nextEntry: ExcelBookEntry = {
+          ...prev,
+          accessionNumber: prev.accessionNumber || accessionNumber.trim(),
+          title: merged.title || prev.title,
+          subTitle: merged.subtitle || prev.subTitle,
+          author1: merged.authors?.[0] || prev.author1,
+          auth2: merged.authors?.[1] || prev.auth2,
+          auth3: merged.authors?.[2] || prev.auth3,
+          callNumber: extraction.callNumber?.value || prev.callNumber,
+          page: merged.page_count ? String(merged.page_count) : prev.page,
+          // Never treat printed cover MRP as purchase price; only accept Purchase Invoice price
+          price: extraction.invoicePrice?.value || prev.price,
+          edition: merged.edition || prev.edition,
+          volume: merged.volume || prev.volume,
+          isbn13: resolvedIsbn13,
+          publisherName: merged.publisher_name || prev.publisherName,
+          publisherYear: merged.publisher_year || prev.publisherYear,
+          publisherPlace: merged.publisher_place || prev.publisherPlace,
+          subjectName: merged.subjects?.[0] || prev.subjectName,
+          keyword: merged.keywords?.length ? merged.keywords.join(", ") : prev.keyword,
+          billNumber: extraction.billNumber?.value || prev.billNumber,
+          billDate: extraction.billDate?.value || prev.billDate,
+        };
+        if (preserveManual && manuallyEditedFields.size > 0) {
+          const nextRec = nextEntry as unknown as Record<string, unknown>;
+          const prevRec = prev as unknown as Record<string, unknown>;
+          for (const k of manuallyEditedFields) {
+            if (String(prev[k] ?? "").trim()) {
+              nextRec[k] = prevRec[k];
+            }
+          }
+        }
+        return nextEntry;
+      });
+
+      setInitialAiBaseline((prev) =>
+        preserveManual && prev
+          ? prev
+          : {
+              title: merged.title || null,
+              subtitle: merged.subtitle || null,
+              authors: merged.authors ?? [],
+              publisherName: merged.publisher_name || null,
+              publisherYear: merged.publisher_year || null,
+              publisherPlace: merged.publisher_place || null,
+              edition: merged.edition || null,
+              volume: merged.volume || null,
+              pageCount: merged.page_count ?? null,
+              isbn13: resolvedIsbn13 || null,
+              subjects: merged.subjects ?? [],
+              keywords: merged.keywords ?? [],
+              source: ocrTag,
+            }
+      );
 
       if (merged.isbn_10 && !isbn10) {
         setIsbn10(merged.isbn_10);
@@ -490,7 +635,7 @@ export function ScanBookWorkspace({
         });
       }
     },
-    [accessionNumber, entry.isbn13, fieldSources, isbn10, lastMetadata, notFoundState?.lookupStatus, toast]
+    [accessionNumber, entry.isbn13, fieldSources, isbn10, lastMetadata, manuallyEditedFields, notFoundState?.lookupStatus, toast]
   );
 
   const logScanEvent = React.useCallback(
@@ -1394,6 +1539,199 @@ export function ScanBookWorkspace({
     rawScannedBarcode,
   ]);
 
+  const executeReanalyzeBook = React.useCallback(
+    async (preserveManual: boolean) => {
+      setPendingReanalyzePrompt(false);
+      preserveEditedNextRef.current = preserveManual;
+      setReanalyzingBook(true);
+      try {
+        if (capturedPhotos.length > 0) {
+          setScannerMode("camera");
+          setCameraScanMode("ai_book");
+          setReanalyzePhotoPulse((p) => p + 1);
+          toast({
+            title: "Re-Analyzing Book Photos",
+            description: preserveManual
+              ? "Re-running Vision & online search while preserving manually edited fields."
+              : "Re-running fresh Vision & online search across all fields.",
+            variant: "info",
+          });
+        } else if (rawScannedBarcode?.trim()) {
+          await handleBarcodeCaptured(rawScannedBarcode, detectedFormat ?? undefined, true);
+        } else if (entry.title.trim() || entry.author1.trim() || entry.isbn13.trim()) {
+          await handleTitleAuthorAiSearch({
+            title: entry.title,
+            author: entry.author1,
+            publisher: entry.publisherName,
+            edition: entry.edition,
+          });
+        } else {
+          toast({
+            title: "Nothing to Re-Analyze",
+            description: "Scan a barcode, capture book photos, or enter Title/Author first.",
+            variant: "warning",
+          });
+        }
+      } finally {
+        setReanalyzingBook(false);
+      }
+    },
+    [
+      capturedPhotos.length,
+      detectedFormat,
+      entry.author1,
+      entry.edition,
+      entry.isbn13,
+      entry.publisherName,
+      entry.title,
+      handleBarcodeCaptured,
+      handleTitleAuthorAiSearch,
+      rawScannedBarcode,
+      toast,
+    ]
+  );
+
+  const handleReanalyzeBook = React.useCallback(() => {
+    if (manuallyEditedFields.size > 0) {
+      setPendingReanalyzePrompt(true);
+      return;
+    }
+    void executeReanalyzeBook(false);
+  }, [executeReanalyzeBook, manuallyEditedFields.size]);
+
+  const handleVerifyTitleAndAuthors = React.useCallback(async () => {
+    if (!entry.title.trim() && !entry.author1.trim()) {
+      toast({
+        title: "Title or Author Required",
+        description: "Enter or extract Title / Author fields before verifying.",
+        variant: "warning",
+      });
+      return;
+    }
+    if (!isOnline) {
+      toast({
+        title: "Offline Mode",
+        description: "Verify Title and Authors requires an active internet connection.",
+        variant: "warning",
+      });
+      return;
+    }
+
+    setVerifyingTitleAuthors(true);
+    try {
+      const res = await fetch("/api/books/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: "two_pass_title_authors",
+          title: entry.title,
+          subtitle: entry.subTitle || null,
+          authors: [entry.author1, entry.auth2, entry.auth3, ...extraAuthors].filter(Boolean),
+          publisherName: entry.publisherName || null,
+          publisherYear: entry.publisherYear || null,
+          reprintYear,
+          publisherPlace: entry.publisherPlace || null,
+          edition: entry.edition || null,
+          volume: entry.volume || null,
+          isbn13: entry.isbn13 || null,
+          ocrTextHint: lastOcrTextHint || undefined,
+          hasPhysicalImages: capturedPhotos.length > 0,
+          runOnlineResearch: true,
+        }),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        verified?: boolean;
+        metadata?: NormalizedBookMetadata;
+        report?: TwoPassVerificationReport;
+        fieldProvenance?: Record<string, FieldProvenance>;
+        sourceReferences?: SourceReference[];
+        error?: string;
+      };
+      if (!res.ok || !json.report) {
+        toast({
+          title: "Verification Failed",
+          description: json.error ?? `Verification request failed (HTTP ${res.status}).`,
+          variant: "error",
+        });
+        return;
+      }
+
+      setVerificationReport(json.report);
+      if (json.fieldProvenance) {
+        setFieldProvenance((prev) => ({ ...prev, ...json.fieldProvenance }));
+      }
+      if (json.sourceReferences?.length) {
+        setSourceReferences((prev) => [...prev, ...json.sourceReferences!]);
+      }
+
+      if (json.metadata && json.report.autoCorrectedFields.length > 0) {
+        const m = json.metadata;
+        setEntry((prev) => ({
+          ...prev,
+          title: m.title || prev.title,
+          subTitle: m.subtitle ?? prev.subTitle,
+          author1: m.authors?.[0] ?? prev.author1,
+          auth2: m.authors?.[1] ?? "",
+          auth3: m.authors?.[2] ?? "",
+          publisherName: m.publisher_name ?? prev.publisherName,
+        }));
+        setExtraAuthors(m.authors?.slice(3) ?? []);
+      }
+
+      if (json.report.issues.length > 0) {
+        setLowConfidenceFields(
+          Array.from(
+            new Set([
+              ...lowConfidenceFields,
+              ...json.report.issues.map((i) =>
+                i.field === "publisherYear" ? "publisher_year" : i.field
+              ),
+            ])
+          )
+        );
+      }
+
+      toast({
+        title: json.verified
+          ? "Title & Authors Verified"
+          : "Title & Authors Flagged for Review",
+        description:
+          json.report.autoCorrectedFields.length > 0
+            ? `Auto-corrected ${json.report.autoCorrectedFields.map((c) => c.field).join(", ")} using Pass 2 Verifier (${json.report.verifierProvider}).`
+            : json.report.issues[0]?.message ??
+              `Verified independently via ${json.report.verifierProvider}.`,
+        variant: json.verified ? "success" : "warning",
+      });
+    } catch {
+      toast({
+        title: "Network Error",
+        description: "Could not reach two-pass verification endpoint.",
+        variant: "error",
+      });
+    } finally {
+      setVerifyingTitleAuthors(false);
+    }
+  }, [
+    capturedPhotos.length,
+    entry.auth2,
+    entry.auth3,
+    entry.author1,
+    entry.edition,
+    entry.isbn13,
+    entry.publisherName,
+    entry.publisherPlace,
+    entry.publisherYear,
+    entry.subTitle,
+    entry.title,
+    entry.volume,
+    extraAuthors,
+    isOnline,
+    lastOcrTextHint,
+    lowConfidenceFields,
+    reprintYear,
+    toast,
+  ]);
+
   const resetForNextBook = React.useCallback(
     (advanceAccession: boolean) => {
       discoverAbortRef.current?.abort();
@@ -1419,6 +1757,16 @@ export function ScanBookWorkspace({
       setConflicts([]);
       setLowConfidenceFields([]);
       setNotApplicableFields([]);
+      setEditors([]);
+      setTranslators([]);
+      setSeriesName(null);
+      setReprintYear(null);
+      setFieldEvidence({});
+      setVerificationReport(null);
+      setManuallyEditedFields(new Set());
+      setInitialAiBaseline(null);
+      setLastOcrTextHint("");
+      setPendingReanalyzePrompt(false);
       setLastMetadata(null);
       setFormErrors({});
       setCoverUrl(null);
@@ -1543,6 +1891,11 @@ export function ScanBookWorkspace({
             sourceReferences,
             discoveryMethod,
             notApplicableFields,
+            editors,
+            translators,
+            seriesName,
+            reprintYear,
+            initialAiBaseline,
             rawScannedBarcode: overridePayload?.customBarcode ?? rawScannedBarcode,
             detectedFormat: overridePayload?.customFormat ?? detectedFormat,
             scannerMode: isBulkMode ? "bulk" : scannerMode,
@@ -1611,10 +1964,12 @@ export function ScanBookWorkspace({
       description,
       detectedFormat,
       discoveryMethod,
+      editors,
       entry,
       extraAuthors,
       fieldProvenance,
       fieldSources,
+      initialAiBaseline,
       isBulkMode,
       isOnline,
       isbn10,
@@ -1626,10 +1981,13 @@ export function ScanBookWorkspace({
       onStatsUpdate,
       rawScannedBarcode,
       refreshPendingCount,
+      reprintYear,
       resetForNextBook,
       scannerMode,
+      seriesName,
       sourceReferences,
       toast,
+      translators,
       verificationStatus,
     ]
   );
@@ -1806,6 +2164,7 @@ export function ScanBookWorkspace({
                   initialCaptureMode={photoCaptureHint}
                   showFallbackNotice={Boolean(notFoundState)}
                   requestedSlot={requestedPhotoSlot}
+                  reanalyzeTrigger={reanalyzePhotoPulse}
                   photos={capturedPhotos}
                   onPhotosChange={setCapturedPhotos}
                   onBarcodeDetectedOnBackCover={(code) => {
@@ -2001,6 +2360,40 @@ export function ScanBookWorkspace({
             existingCopiesCount={existingCopiesCount}
           />
 
+          {pendingReanalyzePrompt && (
+            <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-xs text-amber-950 space-y-2.5">
+              <p className="font-semibold">
+                You have manually edited {manuallyEditedFields.size} field(s). Choose how to apply
+                Re-Analyze Book results:
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => void executeReanalyzeBook(true)}
+                >
+                  Preserve My Verified Edits &amp; Fill Other Fields
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void executeReanalyzeBook(false)}
+                >
+                  Overwrite All Fields
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setPendingReanalyzePrompt(false)}
+                >
+                  Cancel
+                </Button>
+              </div>
+            </div>
+          )}
+
           <DataCompletionDashboard
             entry={entry}
             fieldSources={fieldSources}
@@ -2010,6 +2403,10 @@ export function ScanBookWorkspace({
             notApplicableFields={notApplicableFields}
             researchingMissing={researchingMissing}
             deepResearching={deepResearching}
+            reanalyzing={reanalyzingBook}
+            verifyingTitleAuthors={verifyingTitleAuthors}
+            verificationReport={verificationReport}
+            fieldEvidence={fieldEvidence}
             saving={saving}
             onFindMissingDetails={(labels) => void handleFindMissingDetails(labels, false)}
             onDeepResearch={handleDeepResearch}
@@ -2018,6 +2415,8 @@ export function ScanBookWorkspace({
                 void handleBarcodeCaptured(rawScannedBarcode, detectedFormat ?? undefined);
               }
             }}
+            onReanalyzeBook={handleReanalyzeBook}
+            onVerifyTitleAndAuthors={() => void handleVerifyTitleAndAuthors()}
             onVerifyAndSave={() => void submitSave(false, "verified")}
             onSaveAndNext={() => void submitSave(true)}
             onRequestPhotoCapture={(pageType) => {
@@ -2031,6 +2430,11 @@ export function ScanBookWorkspace({
           <BookDetailsForm
             entry={entry}
             onChange={(field, val) => {
+              setManuallyEditedFields((prev) => {
+                const next = new Set(prev);
+                next.add(field);
+                return next;
+              });
               setEntry((prev) => ({ ...prev, [field]: val }));
               setFormErrors((prev) => ({ ...prev, [field]: undefined }));
             }}
@@ -2042,6 +2446,10 @@ export function ScanBookWorkspace({
             notApplicableFields={notApplicableFields}
             onToggleNotApplicable={handleToggleNotApplicable}
             extraAuthors={extraAuthors}
+            editors={editors}
+            translators={translators}
+            seriesName={seriesName}
+            reprintYear={reprintYear}
             settings={settings}
             verificationStatus={verificationStatus}
             onVerificationStatusChange={setVerificationStatus}

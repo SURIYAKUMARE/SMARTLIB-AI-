@@ -71,6 +71,8 @@ export interface DiscoveryStageStatus {
   completedAt?: string;
 }
 
+export type MetadataExtractionVersion = "v1.0" | "v2.0-semantic-pipeline";
+
 export type FieldEvidenceType =
   | "physical_photo"
   | "authoritative_catalogue"
@@ -78,10 +80,20 @@ export type FieldEvidenceType =
   | "retailer_listing"
   | "ai_grounded_citation"
   | "ai_consensus_unverified"
+  | "librarian_correction"
   | "manual";
+
+export type FieldVerificationLabel =
+  | "Verified"
+  | "Extracted from image"
+  | "Online match"
+  | "Needs review"
+  | "Missing"
+  | "Not applicable";
 
 export interface FieldProvenance {
   value: string;
+  originalOcrText?: string;
   sourceProvider: MetadataSource | "manual";
   sourceUrl?: string;
   imageReference?: string;
@@ -94,6 +106,7 @@ export interface FieldProvenance {
     | "inferred"
     | "needs_review"
     | "manual";
+  verificationLabel?: FieldVerificationLabel;
   conflictStatus: "none" | "conflicting" | "resolved";
   retrievedAt: string;
 }
@@ -223,10 +236,29 @@ export type OcrPageType =
 
 export type OcrConfidenceLevel = "high" | "medium" | "low";
 
+export interface OcrBoundingBox {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+export interface OcrLineBlock {
+  text: string;
+  bbox?: OcrBoundingBox;
+  height?: number;
+  confidence?: number;
+  pageType: OcrPageType;
+  imageWidth?: number;
+  imageHeight?: number;
+}
+
 export interface OcrFieldResult {
   value: string;
   confidence: OcrConfidenceLevel;
   sourcePage: OcrPageType;
+  originalOcrText?: string;
+  evidence?: string;
 }
 
 export interface OcrExtractionResult {
@@ -235,29 +267,58 @@ export interface OcrExtractionResult {
     text: string;
     confidence: number;
     rotationApplied: number;
+    imageWidth?: number;
+    imageHeight?: number;
+    lines?: OcrLineBlock[];
   }>;
   combinedText: string;
   title?: OcrFieldResult;
   subtitle?: OcrFieldResult;
   authors: string[];
+  editors?: string[];
+  translators?: string[];
   authorsConfidence?: OcrConfidenceLevel;
   isbn13?: OcrFieldResult;
   isbn10?: OcrFieldResult;
   publisherName?: OcrFieldResult;
   publisherYear?: OcrFieldResult;
+  reprintYear?: OcrFieldResult;
   publisherPlace?: OcrFieldResult;
   edition?: OcrFieldResult;
   volume?: OcrFieldResult;
+  seriesName?: OcrFieldResult;
   pageCount?: OcrFieldResult;
   callNumber?: OcrFieldResult;
   subjectName?: OcrFieldResult;
   keywords: string[];
+  language?: string | null;
   detectedMrp?: string | null;
   invoicePrice?: OcrFieldResult;
   billNumber?: OcrFieldResult;
   billDate?: OcrFieldResult;
   lowConfidenceFields: string[];
-  engine: "tesseract" | "gemini_vision" | "tesseract+gemini";
+  conflictingFields?: string[];
+  missingFields?: string[];
+  fieldEvidence?: Record<
+    string,
+    {
+      originalOcrText?: string;
+      sourcePage?: OcrPageType;
+      evidence?: string;
+      status?: FieldVerificationLabel;
+    }
+  >;
+  coverMismatchDetected?: boolean;
+  coverMismatchReason?: string | null;
+  extractionVersion?: MetadataExtractionVersion;
+  verificationReport?: TwoPassVerificationReport;
+  engine:
+    | "tesseract"
+    | "gemini_vision"
+    | "openai_vision"
+    | "tesseract+gemini"
+    | "tesseract+openai"
+    | "tesseract+vision";
   suggestedTitleQuery: string;
   suggestedAuthorQuery: string;
 }
@@ -292,6 +353,11 @@ export interface BookRecord {
   cover_url: string | null;
   metadata_source: MetadataSource;
   field_sources: Record<string, MetadataSource | "manual">;
+  editors?: string[];
+  translators?: string[];
+  series_name?: string | null;
+  reprint_year?: string | null;
+  metadata_extraction_version?: string | null;
   created_by: string | null;
   created_at: string;
   updated_at: string;
@@ -382,11 +448,15 @@ export interface NormalizedBookMetadata {
   title: string;
   subtitle: string | null;
   authors: string[];
+  editors?: string[];
+  translators?: string[];
   page_count: number | null;
   edition: string | null;
   volume: string | null;
+  series_name?: string | null;
   publisher_name: string | null;
   publisher_year: string | null;
+  reprint_year?: string | null;
   publisher_place: string | null;
   subjects: string[];
   keywords: string[];
@@ -400,6 +470,112 @@ export interface NormalizedBookMetadata {
   notApplicableFields?: string[];
   fieldProvenance?: Record<string, FieldProvenance>;
   sourceUrls?: SourceReference[];
+  extractionVersion?: MetadataExtractionVersion;
+}
+
+export interface TwoPassVerificationIssue {
+  field: string;
+  severity: "error" | "warning" | "info";
+  code:
+    | "title_equals_author"
+    | "author_in_title"
+    | "title_in_author"
+    | "isbn_in_title"
+    | "year_in_author"
+    | "publisher_in_author"
+    | "duplicate_authors"
+    | "editor_or_translator_as_author"
+    | "reprint_year_as_publication_year"
+    | "isbn_edition_mismatch"
+    | "cover_mismatch"
+    | "unsupported_claim"
+    | "missing_critical_field"
+    | "translated_non_english_title"
+    | "unverified_ai_only";
+  message: string;
+  suggestedValue?: string | string[] | null;
+  evidence?: string;
+}
+
+export interface TwoPassVerificationReport {
+  verified: boolean;
+  verifierProvider: "rule_engine" | "gemini" | "openai" | "gemini+openai";
+  hasExternalOrPhysicalEvidence: boolean;
+  issues: TwoPassVerificationIssue[];
+  autoCorrectedFields: Array<{
+    field: string;
+    previousValue: string;
+    correctedValue: string;
+    reason: string;
+    evidence: string;
+  }>;
+  checkedAt: string;
+}
+
+export interface MetadataCorrectionRecord {
+  id?: string;
+  book_id?: string | null;
+  book_copy_id?: string | null;
+  isbn_13?: string | null;
+  edition?: string | null;
+  raw_barcode?: string | null;
+  field_name: string;
+  previous_value: string | null;
+  corrected_value: string | null;
+  previous_source?: string | null;
+  extraction_version?: string | null;
+  corrected_by?: string | null;
+  created_at?: string;
+}
+
+export type MetadataAuditIssueCode =
+  | "author_as_title"
+  | "duplicate_authors"
+  | "missing_title"
+  | "untitled_placeholder"
+  | "invalid_isbn"
+  | "isbn_in_title"
+  | "conflicting_edition"
+  | "publisher_as_author"
+  | "year_in_author"
+  | "outdated_extraction_version";
+
+export interface MetadataAuditFlaggedRecord {
+  copyId: string;
+  bookId: string;
+  accessionNumber: string;
+  rawScannedBarcode: string | null;
+  verificationStatus: VerificationStatus;
+  metadataSource: MetadataSource;
+  extractionVersion: string | null;
+  issues: Array<{
+    code: MetadataAuditIssueCode;
+    severity: "high" | "medium" | "low";
+    field: string;
+    message: string;
+  }>;
+  currentEntry: ExcelBookEntry;
+  extraAuthors: string[];
+}
+
+export interface MetadataAuditProposal {
+  copyId: string;
+  bookId: string;
+  accessionNumber: string;
+  currentEntry: ExcelBookEntry;
+  proposedEntry: ExcelBookEntry;
+  changedFields: Array<{
+    field: keyof ExcelBookEntry;
+    label: string;
+    oldValue: string;
+    proposedValue: string;
+    evidence: string;
+    sourceUrl?: string;
+  }>;
+  verificationReport?: TwoPassVerificationReport;
+  sourceReferences: SourceReference[];
+  canAutoApply: boolean;
+  warnings: string[];
 }
 
 export interface BookLookupResponse {
@@ -423,6 +599,7 @@ export interface BookLookupResponse {
   requiresPhotoFallback?: boolean;
   sourceReferences?: SourceReference[];
   operatingMode?: AiOperatingMode;
+  verificationReport?: TwoPassVerificationReport;
   missingFields: string[];
   warnings: string[];
   error?: string;

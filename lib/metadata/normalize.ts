@@ -127,11 +127,11 @@ export function mergeNormalizedMetadata(
       return pClean;
     }
     if (pClean) {
-      fieldSources[fieldKey] = pSrc;
+      fieldSources[fieldKey] = p.field_sources[fieldKey] ?? pSrc;
       return pClean;
     }
     if (sClean) {
-      fieldSources[fieldKey] = sSrc;
+      fieldSources[fieldKey] = s.field_sources[fieldKey] ?? sSrc;
       return sClean;
     }
     return null;
@@ -192,20 +192,22 @@ export function mergeNormalizedMetadata(
 
   let pageCount: number | null = p.page_count ?? s.page_count ?? null;
   if (p.page_count && s.page_count && p.page_count !== s.page_count) {
+    const pPageSrc = (p.field_sources.page_count as MetadataSource) ?? p.metadata_source;
+    const sPageSrc = (s.field_sources.page_count as MetadataSource) ?? s.metadata_source;
     conflicts.push({
       field: "page_count",
       label: "Page",
       values: [
-        { source: p.metadata_source, value: String(p.page_count) },
-        { source: s.metadata_source, value: String(s.page_count) },
+        { source: pPageSrc, value: String(p.page_count) },
+        { source: sPageSrc, value: String(s.page_count) },
       ],
     });
-    fieldSources.page_count = p.metadata_source;
+    fieldSources.page_count = p.field_sources.page_count ?? p.metadata_source;
     pageCount = p.page_count;
   } else if (p.page_count) {
-    fieldSources.page_count = p.metadata_source;
+    fieldSources.page_count = p.field_sources.page_count ?? p.metadata_source;
   } else if (s.page_count) {
-    fieldSources.page_count = s.metadata_source;
+    fieldSources.page_count = s.field_sources.page_count ?? s.metadata_source;
   }
 
   const authors = p.authors.length > 0 ? p.authors : s.authors;
@@ -214,37 +216,52 @@ export function mergeNormalizedMetadata(
     s.authors.length > 0 &&
     comparableString(p.authors.join(", ")) !== comparableString(s.authors.join(", "))
   ) {
+    const pAuthSrc = (p.field_sources.authors as MetadataSource) ?? p.metadata_source;
+    const sAuthSrc = (s.field_sources.authors as MetadataSource) ?? s.metadata_source;
     conflicts.push({
       field: "authors",
       label: "Authors",
       values: [
-        { source: p.metadata_source, value: p.authors.join(", ") },
-        { source: s.metadata_source, value: s.authors.join(", ") },
+        { source: pAuthSrc, value: p.authors.join(", ") },
+        { source: sAuthSrc, value: s.authors.join(", ") },
       ],
     });
   }
   if (authors.length > 0) {
-    fieldSources.authors = p.authors.length > 0 ? p.metadata_source : s.metadata_source;
+    fieldSources.authors =
+      p.authors.length > 0
+        ? p.field_sources.authors ?? p.metadata_source
+        : s.field_sources.authors ?? s.metadata_source;
   }
 
   const subjects = normalizeTextList([...p.subjects, ...s.subjects]);
   const keywords = normalizeTextList([...p.keywords, ...s.keywords, ...subjects]);
   if (subjects.length > 0) {
-    fieldSources.subjects = p.subjects.length > 0 ? p.metadata_source : s.metadata_source;
+    fieldSources.subjects =
+      p.subjects.length > 0
+        ? p.field_sources.subjects ?? p.metadata_source
+        : s.field_sources.subjects ?? s.metadata_source;
   }
   if (keywords.length > 0) {
-    fieldSources.keywords = p.keywords.length > 0 ? p.metadata_source : s.metadata_source;
+    fieldSources.keywords =
+      p.keywords.length > 0
+        ? p.field_sources.keywords ?? p.metadata_source
+        : s.field_sources.keywords ?? s.metadata_source;
   }
 
   const coverUrl = p.cover_url ?? s.cover_url ?? null;
   if (coverUrl) {
-    fieldSources.cover_url = p.cover_url ? p.metadata_source : s.metadata_source;
+    fieldSources.cover_url = p.cover_url
+      ? p.field_sources.cover_url ?? p.metadata_source
+      : s.field_sources.cover_url ?? s.metadata_source;
   }
 
   const mergedLowConf = normalizeTextList([
     ...(p.lowConfidenceFields ?? []),
     ...(s.lowConfidenceFields ?? []),
   ]);
+  const editors = normalizeTextList([...(p.editors ?? []), ...(s.editors ?? [])]);
+  const translators = normalizeTextList([...(p.translators ?? []), ...(s.translators ?? [])]);
 
   return {
     isbn_13: p.isbn_13 ?? s.isbn_13,
@@ -252,11 +269,15 @@ export function mergeNormalizedMetadata(
     title,
     subtitle,
     authors,
+    editors: editors.length > 0 ? editors : undefined,
+    translators: translators.length > 0 ? translators : undefined,
     page_count: pageCount,
     edition,
     volume,
+    series_name: p.series_name ?? s.series_name ?? null,
     publisher_name: publisherName,
     publisher_year: publisherYear,
+    reprint_year: p.reprint_year ?? s.reprint_year ?? null,
     publisher_place: publisherPlace,
     subjects,
     keywords,
@@ -267,6 +288,7 @@ export function mergeNormalizedMetadata(
     field_sources: fieldSources,
     conflicts: [...(p.conflicts ?? []), ...conflicts],
     lowConfidenceFields: mergedLowConf.length > 0 ? mergedLowConf : undefined,
+    extractionVersion: p.extractionVersion ?? s.extractionVersion,
   };
 }
 

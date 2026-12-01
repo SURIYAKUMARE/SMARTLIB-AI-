@@ -1,6 +1,7 @@
 export {
   parseOcrBookPages,
   ocrExtractionToNormalizedMetadata,
+  formatOcrLayoutHint,
   type OcrPageInput,
 } from "@/services/bookOcrParser";
 

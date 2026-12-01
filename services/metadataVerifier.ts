@@ -90,7 +90,7 @@ function tokenize(text?: string | null): Set<string> {
   return new Set(
     text
       .toLowerCase()
-      .replace(/[^a-z0-9\s]/g, " ")
+      .replace(/[^\p{L}\p{N}\s]/gu, " ")
       .split(/\s+/)
       .filter((t) => t.length >= 2)
   );
@@ -211,8 +211,42 @@ export function evaluateEditionMatch(
     }
   }
 
+  if (captured.year && candidate.publisher_year && !isbnMatched) {
+    const capY = Number(captured.year);
+    const candY = Number(candidate.publisher_year);
+    if (Number.isFinite(capY) && Number.isFinite(candY)) {
+      if (capY === candY) {
+        matchReasons.push(`Publication year aligns (${candY})`);
+      } else if (Math.abs(capY - candY) > 2 && !(captured.edition && candidate.edition)) {
+        mismatchReasons.push(
+          `Year differs (${captured.year} vs ${candidate.publisher_year}) — possible different edition`
+        );
+      }
+    }
+  }
+
+  // Detect possible title/author swap on captured cover when online candidate aligns in reverse
+  if (
+    captured.title &&
+    candidate.authors.length > 0 &&
+    titleOverlap < 0.3 &&
+    tokenOverlapRatio(captured.title, candidate.authors.join(" ")) >= 0.5 &&
+    (captured.authors?.length
+      ? tokenOverlapRatio(captured.authors.join(" "), candidate.title) >= 0.4
+      : true)
+  ) {
+    mismatchReasons.push("Possible swapped title/author in captured cover");
+  }
+
   let verdict: EditionMatchVerdict = "unverified";
-  if (mismatchReasons.some((m) => m.startsWith("Edition mismatch") || m.startsWith("ISBN differs"))) {
+  if (
+    mismatchReasons.some(
+      (m) =>
+        m.startsWith("Edition mismatch") ||
+        m.startsWith("ISBN differs") ||
+        m.startsWith("Year differs")
+    )
+  ) {
     verdict = "edition_mismatch";
   } else if (isbnMatched && titleOverlap >= 0.4) {
     verdict = "exact_edition_match";

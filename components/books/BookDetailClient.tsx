@@ -188,6 +188,11 @@ export function BookDetailClient({
         entry={entry}
         onChange={(field, val) => setEntry((prev) => (prev ? { ...prev, [field]: val } : prev))}
         fieldSources={copy.book?.field_sources ?? {}}
+        extraAuthors={(copy.book?.authors ?? []).slice(3)}
+        editors={copy.book?.editors ?? []}
+        translators={copy.book?.translators ?? []}
+        seriesName={copy.book?.series_name ?? null}
+        reprintYear={copy.book?.reprint_year ?? null}
         settings={settings}
         verificationStatus={verificationStatus}
         onVerificationStatusChange={setVerificationStatus}

@@ -1,5 +1,9 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { MetadataSource, NormalizedBookMetadata } from "@/types";
+import {
+  METADATA_EXTRACTION_VERSION,
+  inspectMetadataAnomalies,
+} from "@/lib/metadata/fieldGuards";
 
 interface MemoryCacheItem {
   expiresAt: number;
@@ -38,6 +42,24 @@ export function clearMemoryIsbnCache(isbn13?: string): void {
   }
 }
 
+function isUsableCachedMetadata(
+  meta: NormalizedBookMetadata | null | undefined
+): meta is NormalizedBookMetadata {
+  if (!meta) return false;
+  if (meta.extractionVersion !== METADATA_EXTRACTION_VERSION) return false;
+  const anomalies = inspectMetadataAnomalies({
+    title: meta.title,
+    subtitle: meta.subtitle,
+    authors: meta.authors,
+    publisherName: meta.publisher_name,
+    publisherYear: meta.publisher_year,
+    reprintYear: meta.reprint_year,
+    isbn13: meta.isbn_13,
+  });
+  if (anomalies.some((i) => i.severity === "error")) return false;
+  return true;
+}
+
 export async function readCachedBookMetadata(
   isbn13: string,
   supabase?: SupabaseClient | null
@@ -51,9 +73,10 @@ export async function readCachedBookMetadata(
         .gt("expires_at", new Date().toISOString())
         .maybeSingle();
 
-      if (cachedRow?.normalized_metadata) {
+      const candidate = cachedRow?.normalized_metadata as NormalizedBookMetadata | undefined;
+      if (isUsableCachedMetadata(candidate)) {
         return {
-          ...(cachedRow.normalized_metadata as NormalizedBookMetadata),
+          ...candidate,
           metadata_source: "isbn_cache",
         };
       }
@@ -63,7 +86,10 @@ export async function readCachedBookMetadata(
   }
 
   const mem = readMemoryIsbnCache(isbn13);
-  return mem ? { ...mem, metadata_source: "isbn_cache" } : null;
+  if (isUsableCachedMetadata(mem)) {
+    return { ...mem, metadata_source: "isbn_cache" };
+  }
+  return null;
 }
 
 export async function writeCachedBookMetadata(options: {
@@ -75,7 +101,11 @@ export async function writeCachedBookMetadata(options: {
   rawOpenLibrary?: unknown;
   supabase?: SupabaseClient | null;
 }): Promise<void> {
-  writeMemoryIsbnCache(options.isbn13, options.metadata);
+  const stampedMetadata: NormalizedBookMetadata = {
+    ...options.metadata,
+    extractionVersion: options.metadata.extractionVersion ?? METADATA_EXTRACTION_VERSION,
+  };
+  writeMemoryIsbnCache(options.isbn13, stampedMetadata);
   if (!options.supabase) return;
 
   try {
@@ -83,7 +113,7 @@ export async function writeCachedBookMetadata(options: {
       {
         isbn_13: options.isbn13,
         isbn_10: options.isbn10 ?? null,
-        normalized_metadata: options.metadata,
+        normalized_metadata: stampedMetadata,
         raw_google_books: options.rawGoogleBooks ?? null,
         raw_open_library: options.rawOpenLibrary ?? null,
         source: options.source,

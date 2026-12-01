@@ -3,6 +3,7 @@ import type {
   BookLookupResponse,
   BookRecord,
   LookupStatus,
+  MetadataExtractionVersion,
   MetadataSource,
   NormalizedBookMetadata,
   ProviderStatus,
@@ -25,6 +26,8 @@ import {
   readCachedBookMetadata,
   writeCachedBookMetadata,
 } from "@/services/bookCacheService";
+import { applyPermanentCorrectionMemory } from "@/services/correctionMemoryService";
+import { METADATA_EXTRACTION_VERSION } from "@/lib/metadata/fieldGuards";
 
 export { clearMemoryIsbnCache };
 
@@ -38,6 +41,10 @@ function mapBookRecordToNormalized(
     title: book.title,
     subtitle: book.subtitle,
     authors: book.authors ?? [],
+    editors: book.editors ?? [],
+    translators: book.translators ?? [],
+    series_name: book.series_name ?? null,
+    reprint_year: book.reprint_year ?? null,
     page_count: book.page_count,
     edition: book.edition,
     volume: book.volume,
@@ -52,6 +59,9 @@ function mapBookRecordToNormalized(
     metadata_source: sourceOverride ?? book.metadata_source,
     field_sources: book.field_sources ?? {},
     conflicts: [],
+    extractionVersion:
+      (book.metadata_extraction_version as MetadataExtractionVersion | undefined) ??
+      METADATA_EXTRACTION_VERSION,
   };
 }
 
@@ -123,7 +133,14 @@ export async function lookupBookByBarcode(
         .select("id", { count: "exact", head: true })
         .eq("book_id", mappedBook.id);
 
-      const meta = mapBookRecordToNormalized(mappedBook, "local_db");
+      const baseMeta = mapBookRecordToNormalized(mappedBook, "local_db");
+      const { metadata: meta } = await applyPermanentCorrectionMemory({
+        metadata: baseMeta,
+        isbn13: mappedBook.isbn_13,
+        edition: mappedBook.edition,
+        rawBarcode: trimmedRaw,
+        supabase,
+      });
       const missingFields = computeMissingFields(meta);
       return {
         found: true,
@@ -241,7 +258,14 @@ export async function lookupBookByBarcode(
 
       const resolvedSource: MetadataSource =
         typedBook.metadata_source === "excel_import" ? "excel_import" : "local_db";
-      const meta = mapBookRecordToNormalized(typedBook, resolvedSource);
+      const baseMeta = mapBookRecordToNormalized(typedBook, resolvedSource);
+      const { metadata: meta } = await applyPermanentCorrectionMemory({
+        metadata: baseMeta,
+        isbn13,
+        edition: typedBook.edition,
+        rawBarcode: trimmedRaw,
+        supabase,
+      });
       const missingFields = computeMissingFields(meta);
 
       return {
@@ -276,7 +300,14 @@ export async function lookupBookByBarcode(
 
   const cachedMeta = await readCachedBookMetadata(isbn13, supabase);
   if (cachedMeta) {
-    const missingFields = computeMissingFields(cachedMeta);
+    const { metadata: correctedCacheMeta } = await applyPermanentCorrectionMemory({
+      metadata: cachedMeta,
+      isbn13,
+      edition: cachedMeta.edition,
+      rawBarcode: trimmedRaw,
+      supabase,
+    });
+    const missingFields = computeMissingFields(correctedCacheMeta);
     return {
       found: true,
       lookupStatus: missingFields.length >= 3 ? "incomplete_metadata" : "found",
@@ -290,7 +321,7 @@ export async function lookupBookByBarcode(
       source: "isbn_cache",
       matchedBookId: null,
       existingCopiesCount: 0,
-      metadata: cachedMeta,
+      metadata: correctedCacheMeta,
       providerStatuses: [
         { provider: "isbn_cache", label: "ISBN Metadata Cache", status: "found" },
       ],
@@ -399,7 +430,14 @@ export async function lookupBookByBarcode(
     };
   }
 
-  const mergedMeta = mergeMultipleMetadata(hits)!;
+  const baseMergedMeta = mergeMultipleMetadata(hits)!;
+  const { metadata: mergedMeta } = await applyPermanentCorrectionMemory({
+    metadata: baseMergedMeta,
+    isbn13,
+    edition: baseMergedMeta.edition,
+    rawBarcode: trimmedRaw,
+    supabase,
+  });
   const finalSource: MetadataSource =
     hits.length > 1 ? "merged" : hits[0].metadata_source;
   const missingFields = computeMissingFields(mergedMeta);

@@ -91,6 +91,12 @@ import { GET as discoveryStatusGet } from "@/app/api/books/discovery-status/rout
 import { GET as providersStatusGet } from "@/app/api/providers/status/route";
 import { POST as researchFieldsPost } from "@/app/api/books/research-fields/route";
 import { POST as searchBooksPost } from "@/app/api/books/search/route";
+import { DELETE as deleteScansBulk } from "@/app/api/scans/route";
+import { DELETE as deleteScanSingle } from "@/app/api/scans/[id]/route";
+import {
+  GET as adminAuditGet,
+  POST as adminAuditPost,
+} from "@/app/api/admin/metadata-audit/route";
 
 describe("API route integration & authorization", () => {
   beforeEach(() => {
@@ -842,5 +848,227 @@ describe("API route integration & authorization", () => {
     expect(delAllBody.action).toBe("delete_all");
     expect(delAllBody.deletedCount).toBe(2);
     expect(auditInserts.some((a) => a.action === "delete_all_book_copies")).toBe(true);
+  });
+
+  it("supports DELETE /api/scans and DELETE /api/scans/[id] with RBAC, DELETE ALL guard, and RLS error surfacing", async () => {
+    mockAuthState.role = "librarian";
+    const forbiddenRes = await deleteScansBulk(
+      new Request("http://localhost/api/scans", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "delete_selected", ids: ["scan-1"] }),
+      })
+    );
+    expect(forbiddenRes.status).toBe(403);
+
+    const adminProfile: Profile = {
+      id: "admin-1",
+      full_name: "Admin",
+      email: "admin@college.edu",
+      role: "administrator",
+      is_active: true,
+      created_at: "2026-12-01T00:00:00Z",
+      updated_at: "2026-12-01T00:00:00Z",
+    };
+
+    const makeScanSupabase = (opts?: { zeroRowsRls?: boolean }) =>
+      ({
+        from: (table: string) => ({
+          select: (_c?: string, sOpts?: { count?: string; head?: boolean }) => {
+            if (sOpts?.head && table === "scan_history") {
+              return Promise.resolve({ count: 3, error: null });
+            }
+            return {
+              in: async () => ({
+                data: [{ id: "scan-1" }, { id: "scan-2" }],
+                error: null,
+              }),
+            };
+          },
+          delete: () => ({
+            in: async () => ({
+              error: null,
+              count: opts?.zeroRowsRls ? 0 : 2,
+            }),
+            not: async () => ({
+              error: null,
+              count: opts?.zeroRowsRls ? 0 : 3,
+            }),
+          }),
+          insert: async () => ({ error: null }),
+        }),
+      }) as unknown as Awaited<ReturnType<typeof getAuthenticatedContext>> extends {
+        ok: true;
+        ctx: infer C;
+      }
+        ? C extends { supabase: infer S }
+          ? S
+          : never
+        : never;
+
+    // RLS zero-delete block returns 403 with migration hint
+    vi.mocked(getAuthenticatedContext).mockResolvedValueOnce({
+      ok: true,
+      ctx: {
+        userId: "admin-1",
+        email: "admin@college.edu",
+        profile: adminProfile,
+        supabase: makeScanSupabase({ zeroRowsRls: true }),
+      },
+    });
+    const rlsRes = await deleteScansBulk(
+      new Request("http://localhost/api/scans", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "delete_all", confirmText: "DELETE ALL" }),
+      })
+    );
+    expect(rlsRes.status).toBe(403);
+    const rlsBody = (await rlsRes.json()) as { error: string };
+    expect(rlsBody.error).toContain("007_scan_history_delete_policy.sql");
+
+    // Selected delete succeeds
+    vi.mocked(getAuthenticatedContext).mockResolvedValueOnce({
+      ok: true,
+      ctx: {
+        userId: "admin-1",
+        email: "admin@college.edu",
+        profile: adminProfile,
+        supabase: makeScanSupabase(),
+      },
+    });
+    const selRes = await deleteScansBulk(
+      new Request("http://localhost/api/scans", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "delete_selected", ids: ["scan-1", "scan-2"] }),
+      })
+    );
+    expect(selRes.status).toBe(200);
+    const selBody = (await selRes.json()) as { deletedCount: number };
+    expect(selBody.deletedCount).toBe(2);
+
+    // Single delete route succeeds
+    vi.mocked(getAuthenticatedContext).mockResolvedValueOnce({
+      ok: true,
+      ctx: {
+        userId: "admin-1",
+        email: "admin@college.edu",
+        profile: adminProfile,
+        supabase: makeScanSupabase(),
+      },
+    });
+    const singleRes = await deleteScanSingle(new Request("http://localhost/api/scans/scan-1"), {
+      params: Promise.resolve({ id: "scan-1" }),
+    });
+    expect(singleRes.status).toBe(200);
+  });
+
+  it("enforces administrator RBAC on /api/admin/metadata-audit and runs two_pass_title_authors verification on /api/books/verify", async () => {
+    mockAuthState.role = "librarian";
+    const forbiddenRes = await adminAuditGet(
+      new Request("http://localhost/api/admin/metadata-audit")
+    );
+    expect(forbiddenRes.status).toBe(403);
+
+    const forbiddenPost = await adminAuditPost(
+      new Request("http://localhost/api/admin/metadata-audit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "reanalyze", copyId: "copy-1" }),
+      })
+    );
+    expect(forbiddenPost.status).toBe(403);
+
+    mockAuthState.role = "administrator";
+    const prevRows = mockAuthState.copiesRows;
+    mockAuthState.copiesRows = [
+      {
+        id: "copy-audit-1",
+        book_id: "book-audit-1",
+        accession_number: "000801",
+        raw_scanned_barcode: "9780134685991",
+        detected_format: "ISBN-13",
+        scanner_mode: "camera",
+        call_number: null,
+        price: 499.0,
+        department: "CSE",
+        location: "Main",
+        book_type: "Book",
+        bill_number: null,
+        bill_date: null,
+        date_of_entry: "2026-12-01",
+        state: "Good",
+        copy_overrides: {
+          title: "Joshua Bloch",
+          authors: ["Joshua Bloch"],
+        },
+        verification_status: "pending_verification",
+        verified_by: null,
+        verified_at: null,
+        created_by: null,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-01T00:00:00Z",
+        book: {
+          id: "book-audit-1",
+          isbn_13: "9780134685991",
+          isbn_10: null,
+          title: "Joshua Bloch",
+          subtitle: null,
+          authors: ["Joshua Bloch"],
+          page_count: 416,
+          edition: "3rd Edition",
+          volume: null,
+          publisher_name: "Addison-Wesley",
+          publisher_year: "2018",
+          publisher_place: "Boston",
+          subjects: [],
+          keywords: [],
+          description: null,
+          language: "en",
+          cover_url: null,
+          metadata_source: "ocr",
+          field_sources: { title: "ocr" },
+          metadata_extraction_version: "legacy-v1",
+          created_at: "2026-12-01T00:00:00Z",
+          updated_at: "2026-12-01T00:00:00Z",
+        },
+      },
+    ];
+
+    const auditScanRes = await adminAuditGet(
+      new Request("http://localhost/api/admin/metadata-audit")
+    );
+    expect(auditScanRes.status).toBe(200);
+    const auditScanJson = (await auditScanRes.json()) as {
+      flaggedCount: number;
+      records: Array<{ accessionNumber: string; issues: Array<{ code: string }> }>;
+    };
+    expect(auditScanJson.flaggedCount).toBe(1);
+    expect(auditScanJson.records[0].accessionNumber).toBe("000801");
+    expect(auditScanJson.records[0].issues.map((i) => i.code)).toContain("author_as_title");
+    mockAuthState.copiesRows = prevRows;
+
+    const twoPassRes = await verifyPost(
+      new Request("http://localhost/api/books/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: "two_pass_title_authors",
+          title: "Thomas H. Cormen",
+          authors: ["Thomas H. Cormen", "MIT Press"],
+          publisherName: "MIT Press",
+          runOnlineResearch: false,
+          hasPhysicalImages: true,
+        }),
+      })
+    );
+    expect(twoPassRes.status).toBe(200);
+    const twoPassJson = (await twoPassRes.json()) as {
+      verified: boolean;
+      issues: Array<{ code: string }>;
+    };
+    expect(twoPassJson.verified).toBe(false);
+    expect(twoPassJson.issues.some((i) => i.code === "title_equals_author")).toBe(true);
   });
 });

@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
-import { getAuthenticatedContext } from "@/lib/auth/session";
+import { getAuthenticatedContext, requireRole } from "@/lib/auth/session";
+import { deleteAllScanHistory, deleteScanHistoryByIds } from "@/lib/db/scanDeletion";
 import { z } from "zod";
 
 const scanLogSchema = z.object({
@@ -135,4 +136,68 @@ export async function POST(request: Request) {
   }
 
   return NextResponse.json({ success: true, scan: data }, { status: 201 });
+}
+
+const deleteScansSchema = z.discriminatedUnion("action", [
+  z.object({
+    action: z.literal("delete_selected"),
+    ids: z.array(z.string().trim().min(1).max(80)).min(1).max(500),
+  }),
+  z.object({
+    action: z.literal("delete_all"),
+    confirmText: z.literal("DELETE ALL"),
+  }),
+]);
+
+export async function DELETE(request: Request) {
+  const auth = await getAuthenticatedContext();
+  if (!auth.ok) return auth.response;
+
+  const forbidden = requireRole(auth.ctx.profile, ["administrator"]);
+  if (forbidden) return forbidden;
+
+  let body: unknown;
+  try {
+    body = await request.json();
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON request body." }, { status: 400 });
+  }
+
+  const parsed = deleteScansSchema.safeParse(body);
+  if (!parsed.success) {
+    return NextResponse.json(
+      {
+        error:
+          "Invalid delete payload. Provide selected IDs or action='delete_all' with confirmText='DELETE ALL'.",
+        details: parsed.error.flatten(),
+      },
+      { status: 400 }
+    );
+  }
+
+  const { supabase, userId } = auth.ctx;
+
+  if (parsed.data.action === "delete_selected") {
+    const res = await deleteScanHistoryByIds(supabase, userId, parsed.data.ids);
+    if (res.error) {
+      return NextResponse.json({ error: res.error }, { status: res.statusCode ?? 500 });
+    }
+    return NextResponse.json({
+      success: true,
+      action: "delete_selected",
+      deletedCount: res.result?.deletedCount ?? 0,
+      deletedIds: res.result?.deletedIds ?? [],
+    });
+  }
+
+  const allRes = await deleteAllScanHistory(supabase, userId);
+  if (allRes.error) {
+    return NextResponse.json({ error: allRes.error }, { status: allRes.statusCode ?? 500 });
+  }
+
+  return NextResponse.json({
+    success: true,
+    action: "delete_all",
+    deletedCount: allRes.deletedCount ?? 0,
+  });
 }

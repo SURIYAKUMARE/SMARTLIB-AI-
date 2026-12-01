@@ -57,15 +57,15 @@ export function generateSecondaryBookQueries(input: SecondaryBookQueryInput): st
 
   const queries: string[] = [];
 
+  if (isbn) queries.push(`ISBN ${isbn}`);
   if (title && author) queries.push(`"${title}" "${author}"`);
   if (title && publisher) queries.push(`"${title}" "${publisher}"`);
   if (title && edition) queries.push(`"${title}" "${edition}"`);
+  if (author && publisher) queries.push(`"${author}" "${publisher}"`);
+  if (title && year) queries.push(`"${title}" ${year}`);
   if (title && isbn) queries.push(`"${title}" ${isbn}`);
   if (title && author && publisher && year) {
     queries.push(`"${title}" ${author} ${publisher} ${year}`);
-  }
-  if (isbn && queries.length === 0) {
-    queries.push(`ISBN ${isbn}`);
   }
   if (title && queries.length === 0) {
     queries.push(`"${title}" book`);
@@ -77,7 +77,7 @@ export function generateSecondaryBookQueries(input: SecondaryBookQueryInput): st
     queries.push(`${title} ${author} publisher year pages ISBN`);
   }
 
-  return Array.from(new Set(queries)).slice(0, 6);
+  return Array.from(new Set(queries)).slice(0, 7);
 }
 
 export interface FieldResearchQueryInput {

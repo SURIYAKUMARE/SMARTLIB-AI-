@@ -4,6 +4,7 @@ import { getServerAiConfig } from "@/lib/ai/config";
 import { extractYear, normalizeTextList } from "@/lib/metadata/normalize";
 import { normalizeIsbn } from "@/services/isbnValidator";
 import { hasSupportingEvidence, sanitizeUntrustedText, verifyBarcodeCandidate } from "@/services/metadataVerifier";
+import { containsIsbnPattern, sanitizeAuthorCandidates } from "@/lib/metadata/fieldGuards";
 
 export interface GeminiResearchResult {
   status: "found" | "partial_match" | "not_found" | "unavailable" | "api_error" | "skipped";
@@ -102,8 +103,10 @@ export async function researchBookWithGemini(options: {
     options.isbn13 || options.isbn10 || options.rawBarcode
       ? "2. If no authoritative web evidence confirms this exact ISBN/edition, set identified=false and return null fields."
       : "2. Find the matching authoritative edition for the given Title and/or Author (matching Edition/Publisher if provided) and retrieve all verifiable bibliographic fields (including ISBN-13, ISBN-10, subtitle, all authors, publisher name, year, place, edition, volume, page count, subjects, keywords). If no authoritative web evidence confirms the book, set identified=false.",
-    "3. NEVER invent missing fields (set missing fields to null or []).",
-    "4. Return ONLY valid JSON inside a ```json block matching:",
+    "3. Put ONLY the main book title in `title` (never author names, publishers, ISBNs, or promotional slogans). Preserve original spelling and Tamil/Hindi script without translating.",
+    "4. Put ONLY primary authors in `authors` (never editors, translators, reviewers, publishers, or years). Put the edition publication year (NOT reprint year) in `publisherYear`.",
+    "5. NEVER invent missing fields (set missing fields to null or []).",
+    "6. Return ONLY valid JSON inside a ```json block matching:",
     '{ "identified": boolean, "title": string|null, "subtitle": string|null, "authors": string[], "isbn13": string|null, "isbn10": string|null, "publisherName": string|null, "publisherYear": string|null, "publisherPlace": string|null, "edition": string|null, "volume": string|null, "pageCount": number|null, "subjects": string[], "keywords": string[], "evidenceSummary": string|null, "sourceUrls": string[] }',
   ]
     .filter(Boolean)
@@ -213,14 +216,15 @@ export async function researchBookWithGemini(options: {
         : null;
 
     const cleanTitle = sanitizeUntrustedText(g.title, 350);
-    if (!cleanTitle) {
+    if (!cleanTitle || containsIsbnPattern(cleanTitle)) {
       return { status: "not_found", metadata: null, sourceReferences: chunkRefs, searchQueries };
     }
 
-    const authors = normalizeTextList(
-      g.authors.map((a) => sanitizeUntrustedText(a, 120) ?? "").filter(Boolean)
-    );
     const publisherName = sanitizeUntrustedText(g.publisherName, 200);
+    const authors = sanitizeAuthorCandidates(
+      g.authors.map((a) => sanitizeUntrustedText(a, 120) ?? "").filter(Boolean),
+      { publisherName }
+    ).authors;
     const publisherYear = extractYear(g.publisherYear ?? "");
     const publisherPlace = sanitizeUntrustedText(g.publisherPlace, 120);
     const edition = sanitizeUntrustedText(g.edition, 100);

@@ -14,6 +14,9 @@ import {
   type VisionExtractedPayload,
 } from "@/services/bookVisionService";
 import { mergeMultipleMetadata } from "@/lib/metadata/normalize";
+import { verifyBookMetadataTwoPass } from "@/services/bookVerificationAgent";
+import { applyPermanentCorrectionMemory } from "@/services/correctionMemoryService";
+import { METADATA_EXTRACTION_VERSION } from "@/lib/metadata/fieldGuards";
 
 export const runtime = "nodejs";
 
@@ -152,15 +155,80 @@ export async function POST(request: Request) {
   }
 
   const normalizedList = results.map(visionPayloadToNormalizedMetadata);
-  const merged = mergeMultipleMetadata(normalizedList);
+  const mergedRaw = mergeMultipleMetadata(normalizedList)!;
+
+  const coverMismatchEntries = results.filter((r) => r.frontBackSameBook === false);
+  const coverMismatchDetected = coverMismatchEntries.length > 0;
+  const coverMismatchReason =
+    coverMismatchEntries.find((r) => r.coverMismatchReason)?.coverMismatchReason ??
+    (coverMismatchDetected
+      ? "Uploaded front and back cover photos appear to belong to different books."
+      : null);
+
+  const primaryExtractor =
+    results[0].engine === "openai_vision" ? "openai" : "gemini";
+
+  const pass2 = await verifyBookMetadataTwoPass({
+    metadata: {
+      ...mergedRaw,
+      extractionVersion: mergedRaw.extractionVersion ?? METADATA_EXTRACTION_VERSION,
+    },
+    ocrTextHint: parsed.data.ocrTextHint,
+    extractorProvider: primaryExtractor,
+    hasPhysicalImages: true,
+    coverMismatchDetected,
+    coverMismatchReason,
+    supabase: auth.ctx.supabase,
+    actorId: auth.ctx.userId,
+    signal: request.signal,
+  });
+
+  const { metadata: verifiedNormalized } = await applyPermanentCorrectionMemory({
+    metadata: pass2.metadata,
+    isbn13: pass2.metadata.isbn_13,
+    edition: pass2.metadata.edition,
+    supabase: auth.ctx.supabase,
+  });
+
+  const primaryExtracted: VisionExtractedPayload = {
+    ...results[0],
+    title: verifiedNormalized.title || results[0].title,
+    subtitle: verifiedNormalized.subtitle ?? results[0].subtitle,
+    authors: verifiedNormalized.authors.length > 0 ? verifiedNormalized.authors : results[0].authors,
+    publisherName: verifiedNormalized.publisher_name ?? results[0].publisherName,
+    frontBackSameBook: !coverMismatchDetected,
+    coverMismatchReason,
+  };
+
+  const conflictingFields = Array.from(
+    new Set([
+      ...results.flatMap((r) => r.conflictingFields ?? []),
+      ...pass2.report.issues
+        .filter((i) => i.severity === "error" || i.severity === "warning")
+        .map((i) => i.field),
+    ])
+  );
+
+  for (const iss of pass2.report.issues) {
+    if (iss.severity === "error") {
+      warnings.push(iss.message);
+    }
+  }
 
   return NextResponse.json({
     configured: true,
     freeOcrFallback: false,
     operatingMode: policy.mode,
-    extracted: results[0],
+    extracted: primaryExtracted,
     allVisionResults: results,
-    normalized: merged,
-    warnings,
+    normalized: verifiedNormalized,
+    coverMismatchDetected,
+    coverMismatchReason,
+    fieldEvidence: primaryExtracted.fieldEvidence,
+    conflictingFields,
+    missingFields: primaryExtracted.missingFields,
+    verificationReport: pass2.report,
+    extractionVersion: METADATA_EXTRACTION_VERSION,
+    warnings: Array.from(new Set(warnings)),
   });
 }

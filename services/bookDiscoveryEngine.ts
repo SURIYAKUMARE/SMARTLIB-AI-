@@ -12,6 +12,7 @@ import type {
   ProviderStatus,
   SecondarySearchCandidate,
   SourceReference,
+  TwoPassVerificationReport,
 } from "@/types";
 import {
   canUseProviderWithinBudget,
@@ -45,6 +46,12 @@ import {
   verifyBarcodeCandidate,
   type CapturedBookReference,
 } from "@/services/metadataVerifier";
+import { verifyBookMetadataTwoPass } from "@/services/bookVerificationAgent";
+import { applyPermanentCorrectionMemory } from "@/services/correctionMemoryService";
+import {
+  inspectMetadataAnomalies,
+  METADATA_EXTRACTION_VERSION,
+} from "@/lib/metadata/fieldGuards";
 
 interface DiscoveryTrackerRecord {
   snapshot: DiscoverySessionSnapshot;
@@ -764,16 +771,22 @@ export async function discoverBookPipeline(options: {
   // =========================================================================
   const preAgg = aggregateDiscoveryMetadata(candidates);
   const preMissing = computeMissingFields(preAgg.metadata);
+  const expandedMissing = [...preMissing];
+  if (preAgg.metadata?.title?.trim()) {
+    if (!preAgg.metadata.edition?.trim()) expandedMissing.push("Edition");
+    if (!preAgg.metadata.publisher_place?.trim()) expandedMissing.push("Publisher Place");
+    if (!preAgg.metadata.subjects?.length) expandedMissing.push("Subjects");
+  }
   if (
     !sig.aborted &&
     preAgg.metadata?.title?.trim() &&
-    preMissing.length > 0 &&
+    (preMissing.length > 0 || (options.deepMode && expandedMissing.length > 0)) &&
     (options.deepMode || cfg.geminiApiKey || (cfg.googleSearchApiKey && cfg.googleSearchEngineId))
   ) {
     emit(
       "field_research",
       "searching",
-      `Researching missing fields: ${preMissing.join(", ")}...`
+      `Researching missing fields: ${expandedMissing.join(", ")}...`
     );
     const enriched = await researchMissingBookFields({
       isbn13,
@@ -783,7 +796,7 @@ export async function discoverBookPipeline(options: {
       publisherName: preAgg.metadata.publisher_name,
       publisherYear: preAgg.metadata.publisher_year,
       edition: preAgg.metadata.edition,
-      missingFields: preMissing,
+      missingFields: expandedMissing,
       deepMode: Boolean(options.deepMode),
       existingMetadata: preAgg.metadata,
       supabase: options.supabase,
@@ -794,7 +807,7 @@ export async function discoverBookPipeline(options: {
       candidates.push({
         metadata: enriched.mergedMetadata,
         sourceUrl: enriched.sourceReferences[0]?.url,
-        evidence: `Field-level enrichment (${preMissing.join(", ")})`,
+        evidence: `Field-level enrichment (${expandedMissing.join(", ")})`,
       });
       emit("field_research", enriched.foundNewFields ? "found" : "not_found");
     } else {
@@ -811,11 +824,55 @@ export async function discoverBookPipeline(options: {
   }
 
   // =========================================================================
-  // Finalize Aggregation, Verification & Photo Capture Trigger
+  // Finalize Aggregation, Pass 2 Verification, Correction Memory & Photo Trigger
   // =========================================================================
-  emit("metadata_verification", "searching", "Aggregating provenance and verifying fields...");
+  emit("metadata_verification", "searching", "Running two-pass verification and checking conflicts...");
   const finalAgg = aggregateDiscoveryMetadata(candidates);
-  const finalMeta = finalAgg.metadata;
+  let finalMeta = finalAgg.metadata;
+  let verificationReport: TwoPassVerificationReport | undefined;
+
+  if (finalMeta) {
+    const { metadata: correctedMeta } = await applyPermanentCorrectionMemory({
+      metadata: finalMeta,
+      isbn13: finalMeta.isbn_13 ?? isbn13,
+      edition: finalMeta.edition,
+      rawBarcode: options.rawBarcode.trim(),
+      supabase: options.supabase,
+    });
+    const anomalyIssues = inspectMetadataAnomalies({
+      title: correctedMeta.title,
+      subtitle: correctedMeta.subtitle,
+      authors: correctedMeta.authors,
+      publisherName: correctedMeta.publisher_name,
+      publisherYear: correctedMeta.publisher_year,
+      reprintYear: correctedMeta.reprint_year,
+      isbn13: correctedMeta.isbn_13,
+    });
+    const hasAnomalyErrors = anomalyIssues.some((i) => i.severity === "error");
+    const pass2 = await verifyBookMetadataTwoPass({
+      metadata: {
+        ...correctedMeta,
+        extractionVersion: correctedMeta.extractionVersion ?? METADATA_EXTRACTION_VERSION,
+      },
+      sourceReferences: finalAgg.sourceReferences,
+      hasPhysicalImages: false,
+      skipAiCall:
+        sig.aborted ||
+        (!hasAnomalyErrors &&
+          correctedMeta.conflicts.length === 0 &&
+          finalAgg.sourceReferences.length > 0),
+      supabase: options.supabase,
+      actorId: options.actorId,
+      signal: sig,
+    });
+    finalMeta = pass2.metadata;
+    verificationReport = pass2.report;
+    for (const iss of pass2.report.issues) {
+      if (iss.severity === "error") {
+        warnings.push(iss.message);
+      }
+    }
+  }
   const finalMissing = computeMissingFields(finalMeta);
 
   if (sig.aborted) {
@@ -941,6 +998,7 @@ export async function discoverBookPipeline(options: {
     requiresPhotoFallback: isIncomplete,
     sourceReferences: finalAgg.sourceReferences,
     operatingMode: policy.mode,
+    verificationReport,
     missingFields: finalMissing,
     warnings,
   };
@@ -958,14 +1016,14 @@ function isSameBookAsAnchor(
   const norm = (v?: string | null) =>
     (v ?? "")
       .toLowerCase()
-      .replace(/[^a-z0-9\s]/g, " ")
+      .replace(/[^\p{L}\p{N}\s]/gu, " ")
       .replace(/\s+/g, " ")
       .trim();
   const aTitle = norm(anchor.title);
   const cTitle = norm(candidate.title);
   if (aTitle && cTitle && aTitle !== cTitle) {
-    const aTokens = new Set(aTitle.split(" ").filter((t) => t.length > 2));
-    const cTokens = cTitle.split(" ").filter((t) => t.length > 2);
+    const aTokens = new Set(aTitle.split(" ").filter((t) => t.length >= 2));
+    const cTokens = cTitle.split(" ").filter((t) => t.length >= 2);
     const overlap = cTokens.filter((t) => aTokens.has(t)).length;
     if (aTokens.size > 0 && overlap / Math.max(aTokens.size, cTokens.length || 1) < 0.45) {
       return false;
@@ -978,6 +1036,23 @@ function isSameBookAsAnchor(
     const cParts = new Set(cAuth.split(" ").filter((t) => t.length > 1));
     const authMatch = aParts.some((p) => cParts.has(p));
     if (!authMatch) return false;
+  }
+  // Never merge distinct editions or widely diverging publication years
+  const normEd = (e?: string | null) =>
+    (e ?? "")
+      .toLowerCase()
+      .replace(/\b(?:edition|ed\.?)\b/gi, "")
+      .replace(/[^a-z0-9]/g, "")
+      .trim();
+  const aEd = normEd(anchor.edition);
+  const cEd = normEd(candidate.edition);
+  if (aEd && cEd && aEd !== cEd) {
+    return false;
+  }
+  const aYr = anchor.publisher_year?.match(/\b(?:1[89]\d{2}|20\d{2})\b/)?.[0];
+  const cYr = candidate.publisher_year?.match(/\b(?:1[89]\d{2}|20\d{2})\b/)?.[0];
+  if (aYr && cYr && Math.abs(Number(aYr) - Number(cYr)) > 2) {
+    return false;
   }
   return true;
 }
@@ -1053,7 +1128,7 @@ export async function searchOnlineAfterPhotoCapture(options: {
         ? "author"
         : "general";
 
-  const [catalogueRes, extraGb, extraOl] = await Promise.all([
+  const [catalogueRes, extraGb, extraOl, extraIsbnCat] = await Promise.all([
     searchBooksByText(primaryQuery, primaryType, options.supabase, structuredFilters),
     queries[1]
       ? searchGoogleBooks(queries[1], "general", structuredFilters)
@@ -1061,10 +1136,20 @@ export async function searchOnlineAfterPhotoCapture(options: {
     queries[1]
       ? searchOpenLibrary(queries[1], "general", structuredFilters)
       : Promise.resolve({ results: [] }),
+    options.captured.isbn13
+      ? searchAdditionalCatalogues({
+          isbn13: options.captured.isbn13,
+          isbn10: null,
+          signal: options.signal,
+        })
+      : Promise.resolve({ candidates: [], warnings: [], providerStatuses: [] }),
   ]);
 
   for (const loc of catalogueRes.localResults) {
     rawMatches.push({ meta: loc, bookId: loc.bookId });
+  }
+  for (const c of extraIsbnCat.candidates) {
+    rawMatches.push({ meta: c.metadata, url: c.sourceUrl });
   }
   for (const ext of [
     ...catalogueRes.externalResults,
@@ -1077,6 +1162,7 @@ export async function searchOnlineAfterPhotoCapture(options: {
     });
   }
   warnings.push(...catalogueRes.warnings);
+  if (extraIsbnCat.warnings.length > 0) warnings.push(...extraIsbnCat.warnings);
 
   providerStatuses.push({
     provider: "local_db",
@@ -1312,12 +1398,16 @@ export async function searchOnlineAfterPhotoCapture(options: {
 
   evaluated.sort((a, b) => verdictRank[a.verdict] - verdictRank[b.verdict]);
 
-  const anchor = evaluated.find((c) => c.verdict !== "edition_mismatch") ?? evaluated[0] ?? null;
+  // Never auto-accept weak unverified or edition-mismatched results over reliable physical-book evidence
+  const anchor =
+    evaluated.find(
+      (c) => c.verdict === "exact_edition_match" || c.verdict === "partial_match"
+    ) ?? null;
   const mergeGroup: ProvenanceCandidate[] = anchor
     ? evaluated
         .filter(
           (c) =>
-            c.verdict !== "edition_mismatch" &&
+            (c.verdict === "exact_edition_match" || c.verdict === "partial_match") &&
             isSameBookAsAnchor(anchor.metadata, c.metadata)
         )
         .map((c) => ({
@@ -1333,12 +1423,48 @@ export async function searchOnlineAfterPhotoCapture(options: {
     : [];
 
   const aggregated = aggregateDiscoveryMetadata(mergeGroup);
+  let mergedMetadata = aggregated.metadata;
+  if (mergedMetadata) {
+    const { metadata: corrected } = await applyPermanentCorrectionMemory({
+      metadata: mergedMetadata,
+      isbn13: mergedMetadata.isbn_13 ?? options.captured.isbn13,
+      edition: mergedMetadata.edition ?? options.captured.edition,
+      supabase: options.supabase,
+    });
+    const anomalyIssues = inspectMetadataAnomalies({
+      title: corrected.title,
+      subtitle: corrected.subtitle,
+      authors: corrected.authors,
+      publisherName: corrected.publisher_name,
+      publisherYear: corrected.publisher_year,
+      reprintYear: corrected.reprint_year,
+      isbn13: corrected.isbn_13,
+    });
+    const hasAnomalyErrors = anomalyIssues.some((i) => i.severity === "error");
+    const pass2 = await verifyBookMetadataTwoPass({
+      metadata: {
+        ...corrected,
+        extractionVersion: corrected.extractionVersion ?? METADATA_EXTRACTION_VERSION,
+      },
+      onlineCandidates: mergeGroup.map((m) => m.metadata),
+      sourceReferences: aggregated.sourceReferences,
+      hasPhysicalImages: Boolean(options.captured.title && !options.captured.isbn13),
+      skipAiCall:
+        !hasAnomalyErrors &&
+        corrected.conflicts.length === 0 &&
+        aggregated.sourceReferences.length > 0,
+      supabase: options.supabase,
+      actorId: options.actorId,
+      signal: options.signal,
+    });
+    mergedMetadata = pass2.metadata;
+  }
 
   return {
     queriesExecuted: queries,
     candidates: evaluated,
-    mergedMetadata: aggregated.metadata,
-    fieldProvenance: aggregated.fieldProvenance,
+    mergedMetadata,
+    fieldProvenance: mergedMetadata?.fieldProvenance ?? aggregated.fieldProvenance,
     sourceReferences: aggregated.sourceReferences,
     providerStatuses,
     warnings: Array.from(new Set(warnings)),

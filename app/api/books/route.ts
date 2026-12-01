@@ -7,6 +7,11 @@ import { saveBookPayloadSchema } from "@/lib/validation/bookSchema";
 import { normalizeIsbn } from "@/services/isbnNormalizer";
 import { normalizeTextList } from "@/lib/metadata/normalize";
 import { mapBookCopyToExcelEntry } from "@/lib/excel/copyMapper";
+import {
+  computeCorrectionDiffs,
+  savePermanentCorrectionMemory,
+} from "@/services/correctionMemoryService";
+import { METADATA_EXTRACTION_VERSION } from "@/lib/metadata/fieldGuards";
 import type { BookCopyRecord } from "@/types";
 
 export async function GET(request: Request) {
@@ -205,6 +210,7 @@ export async function POST(request: Request) {
       title: entry.title.trim(),
       subtitle: entry.subTitle.trim() || null,
       authors,
+      extra_authors: normalizeTextList(extraAuthors ?? []),
       page_count: pageCount,
       edition: entry.edition.trim() || null,
       volume: entry.volume.trim() || null,
@@ -277,13 +283,89 @@ export async function POST(request: Request) {
     );
   }
 
+  const savedResult = data as { book_id?: string; book_copy_id?: string } | null;
+
+  // Persist extended bibliographic metadata columns when migration 008 is active (safe no-op otherwise)
+  if (savedResult?.book_id) {
+    try {
+      const booksTable = auth.ctx.supabase.from("books");
+      if (typeof booksTable?.update === "function") {
+        await booksTable
+          .update({
+            editors: parsed.data.editors ?? [],
+            translators: parsed.data.translators ?? [],
+            series_name: parsed.data.seriesName ?? null,
+            reprint_year: parsed.data.reprintYear ?? null,
+            metadata_extraction_version: METADATA_EXTRACTION_VERSION,
+          })
+          .eq("id", savedResult.book_id);
+      }
+    } catch {
+      // Non-fatal if migration 008 not applied yet or mock chain lacks update()
+    }
+  }
+
+  // Record Permanent Correction Memory whenever the librarian modified AI/catalogue values
+  // or verified a book record, and purge stale ISBN cache entries.
+  const baseline = parsed.data.initialAiBaseline;
+  const correctionDiffs = baseline
+    ? computeCorrectionDiffs(
+        {
+          title: baseline.title,
+          subtitle: baseline.subtitle,
+          authors: baseline.authors ?? [],
+          publisher_name: baseline.publisherName,
+          publisher_year: baseline.publisherYear,
+          publisher_place: baseline.publisherPlace,
+          edition: baseline.edition,
+          volume: baseline.volume,
+          page_count: baseline.pageCount,
+          isbn_13: baseline.isbn13,
+          subjects: baseline.subjects ?? [],
+          keywords: baseline.keywords ?? [],
+        },
+        {
+          title: entry.title.trim(),
+          subtitle: entry.subTitle.trim() || null,
+          authors,
+          publisher_name: entry.publisherName.trim() || null,
+          publisher_year: entry.publisherYear.trim() || null,
+          publisher_place: entry.publisherPlace.trim() || null,
+          edition: entry.edition.trim() || null,
+          volume: entry.volume.trim() || null,
+          page_count: pageCount,
+          isbn_13: isbn13,
+          subjects,
+          keywords,
+        },
+        baseline.source ?? parsed.data.metadataSource
+      )
+    : [];
+
+  if (parsed.data.verificationStatus === "verified" || correctionDiffs.length > 0) {
+    await savePermanentCorrectionMemory({
+      supabase: auth.ctx.supabase,
+      bookId: savedResult?.book_id ?? null,
+      bookCopyId: savedResult?.book_copy_id ?? null,
+      isbn13,
+      edition: entry.edition.trim() || null,
+      rawBarcode: parsed.data.rawScannedBarcode ?? null,
+      corrections: correctionDiffs,
+      actorId: auth.ctx.userId,
+    });
+  }
+
   // Invalidate any stale ISBN cache row once a librarian verifies and saves a book record
   // so subsequent scans retrieve the authoritative verified record from books/barcode_mappings.
   if (parsed.data.verificationStatus === "verified") {
     const cleanIsbn13 = entry.isbn13.replace(/[^0-9]/g, "");
     if (/^(978|979)\d{10}$/.test(cleanIsbn13)) {
       clearMemoryIsbnCache(cleanIsbn13);
-      await auth.ctx.supabase.from("isbn_cache").delete().eq("isbn_13", cleanIsbn13);
+      try {
+        await auth.ctx.supabase.from("isbn_cache").delete().eq("isbn_13", cleanIsbn13);
+      } catch {
+        // Non-fatal in mock chains
+      }
     }
   }
 

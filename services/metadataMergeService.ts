@@ -18,28 +18,28 @@ export interface ProvenanceCandidate {
 
 const SOURCE_PRIORITY: Record<MetadataSource, number> = {
   local_db: 100,
+  manual: 99,
   excel_import: 95,
-  ocr_merged: 90,
-  ocr: 88,
-  gemini_vision: 86,
-  openai_vision: 85,
-  isbn_cache: 82,
-  library_of_congress: 80,
-  worldcat: 79,
-  publisher_site: 78,
-  university_library: 77,
-  inflibnet_indcat: 76,
-  indian_isbn_agency: 76,
-  open_library: 76,
-  isbndb: 75,
-  crossref: 74,
-  internet_archive: 72,
-  google_books: 70,
+  library_of_congress: 92,
+  worldcat: 91,
+  inflibnet_indcat: 90,
+  indian_isbn_agency: 90,
+  publisher_site: 89,
+  university_library: 88,
+  open_library: 87,
+  isbndb: 85,
+  crossref: 84,
+  internet_archive: 82,
+  google_books: 81,
+  isbn_cache: 80,
+  gemini_vision: 78,
+  openai_vision: 77,
+  ocr_merged: 75,
+  ocr: 68,
   gemini_research: 64,
   openai_research: 62,
   google_search: 60,
   merged: 50,
-  manual: 99,
 };
 
 function priorityScore(src: MetadataSource): number {
@@ -86,23 +86,36 @@ function buildFieldEntry(
       ? "ai_consensus_unverified"
       : classifyEvidenceType(src, candidate.sourceUrl);
 
+  const verificationStatus =
+    isAiResearch && !backed
+      ? "needs_review"
+      : candidate.isVerifiedSource
+        ? "verified"
+        : isOcr
+          ? "ocr_extracted"
+          : candidate.sourceUrl
+            ? "evidence_backed"
+            : "needs_review";
+
+  const verificationLabel =
+    verificationStatus === "verified"
+      ? "Verified"
+      : verificationStatus === "ocr_extracted"
+        ? "Extracted from image"
+        : verificationStatus === "evidence_backed"
+          ? "Online match"
+          : "Needs review";
+
   return {
     value,
+    originalOcrText: isOcr ? value : undefined,
     sourceProvider: src,
     sourceUrl: candidate.sourceUrl,
     imageReference: candidate.imageReference,
     evidence: candidate.evidence,
     evidenceType,
-    verificationStatus:
-      isAiResearch && !backed
-        ? "needs_review"
-        : candidate.isVerifiedSource
-          ? "verified"
-          : isOcr
-            ? "ocr_extracted"
-            : candidate.sourceUrl
-              ? "evidence_backed"
-              : "needs_review",
+    verificationStatus,
+    verificationLabel,
     conflictStatus: hasConflict ? "conflicting" : "none",
     retrievedAt: candidate.retrievedAt ?? new Date().toISOString(),
   };

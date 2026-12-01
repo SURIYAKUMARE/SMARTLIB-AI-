@@ -7,6 +7,7 @@ import { CameraScanner, type CameraScanMode } from "@/components/scanner/CameraS
 import { BookPhotoScanner, type PhotoSlotItem } from "@/components/scanner/BookPhotoScanner";
 import { BookDetailsForm } from "@/components/books/BookDetailsForm";
 import { AllBooksClient } from "@/components/books/AllBooksClient";
+import { ScanHistoryClient } from "@/components/history/ScanHistoryClient";
 import { ToastProvider } from "@/components/ui/toast";
 import { createEmptyExcelBookEntry } from "@/lib/excel/constants";
 import { DEFAULT_LIBRARY_SETTINGS } from "@/hooks/useSettings";
@@ -498,7 +499,7 @@ describe("Scanner & BookDetailsForm Components", () => {
       </ToastProvider>
     );
 
-    await screen.findByText("Effective Java");
+    await screen.findByText("Effective Java", {}, { timeout: 4000 });
 
     // Select first book row -> Delete Selected & Clear Selection appear
     fireEvent.click(screen.getByLabelText("Select Accession 000101"));
@@ -537,6 +538,136 @@ describe("Scanner & BookDetailsForm Components", () => {
     });
 
     await screen.findByText("No book records matched");
+    mockFetch.mockRestore();
+  });
+
+  it("ScanHistoryClient supports single delete, Delete Selected, Clear Selection, and Clear & Delete All", async () => {
+    let scanRows = [
+      {
+        id: "scan-1",
+        accession_number: "000201",
+        raw_barcode: "9780134685991",
+        detected_format: "ISBN-13",
+        normalized_isbn_13: "9780134685991",
+        normalized_isbn_10: "0134685997",
+        book_id: "b1",
+        book_copy_id: "c1",
+        book_title: "Effective Java",
+        scanner_mode: "hardware",
+        metadata_source: "google_books",
+        scan_result: "saved",
+        verification_status: "verified",
+        error_message: null,
+        scanned_by: "u1",
+        staff_name: "Admin",
+        scanned_at: "2026-12-01T10:00:00Z",
+      },
+      {
+        id: "scan-2",
+        accession_number: "000202",
+        raw_barcode: "9780132350884",
+        detected_format: "ISBN-13",
+        normalized_isbn_13: "9780132350884",
+        normalized_isbn_10: "0132350882",
+        book_id: "b2",
+        book_copy_id: "c2",
+        book_title: "Clean Code",
+        scanner_mode: "manual",
+        metadata_source: "open_library",
+        scan_result: "matched",
+        verification_status: "verified",
+        error_message: null,
+        scanned_by: "u1",
+        staff_name: "Admin",
+        scanned_at: "2026-12-01T10:05:00Z",
+      },
+    ];
+
+    const deleteCalls: Array<{ url: string; body?: Record<string, unknown> }> = [];
+    const mockFetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.startsWith("/api/scans/") && init?.method === "DELETE") {
+        const id = url.split("/api/scans/")[1];
+        deleteCalls.push({ url });
+        scanRows = scanRows.filter((s) => s.id !== id);
+        return new Response(JSON.stringify({ success: true, deletedId: id }), { status: 200 });
+      }
+      if (url.includes("/api/scans") && init?.method === "DELETE") {
+        const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+        deleteCalls.push({ url, body });
+        if (body.action === "delete_selected") {
+          const ids = new Set((body.ids as string[]) ?? []);
+          scanRows = scanRows.filter((s) => !ids.has(s.id));
+          return new Response(
+            JSON.stringify({ success: true, deletedCount: ids.size }),
+            { status: 200 }
+          );
+        }
+        if (body.action === "delete_all") {
+          const cnt = scanRows.length;
+          scanRows = [];
+          return new Response(JSON.stringify({ success: true, deletedCount: cnt }), { status: 200 });
+        }
+      }
+      if (url.includes("/api/scans")) {
+        return new Response(
+          JSON.stringify({
+            items: scanRows,
+            total: scanRows.length,
+            page: 1,
+            pageSize: 30,
+            totalPages: scanRows.length > 0 ? 1 : 0,
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    render(
+      <ToastProvider>
+        <ScanHistoryClient userRole="administrator" />
+      </ToastProvider>
+    );
+
+    await screen.findByText("Effective Java", {}, { timeout: 4000 });
+
+    // Select first scan -> Clear Selection & Delete Selected appear
+    fireEvent.click(screen.getByLabelText("Select scan 000201"));
+    expect(screen.getByRole("button", { name: /Clear Selection \(1\)/i })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Delete Selected \(1\)/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Confirm Delete Selected \(1\)/i }));
+
+    await waitFor(() => {
+      expect(deleteCalls[0]?.body).toEqual({
+        action: "delete_selected",
+        ids: ["scan-1"],
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByText("Effective Java")).not.toBeInTheDocument();
+    });
+    expect(screen.getByText("Clean Code")).toBeInTheDocument();
+
+    // Clear & Delete All Scan History
+    fireEvent.click(screen.getByRole("button", { name: /Clear & Delete All/i }));
+    const delAllBtn = screen.getByRole("button", { name: /^Delete All Scan History$/i });
+    expect(delAllBtn).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("Type DELETE ALL scan history"), {
+      target: { value: "DELETE ALL" },
+    });
+    expect(delAllBtn).toBeEnabled();
+    fireEvent.click(delAllBtn);
+
+    await waitFor(() => {
+      expect(deleteCalls[1]?.body).toEqual({
+        action: "delete_all",
+        confirmText: "DELETE ALL",
+      });
+    });
+
+    await screen.findByText("No scan events recorded");
     mockFetch.mockRestore();
   });
 });

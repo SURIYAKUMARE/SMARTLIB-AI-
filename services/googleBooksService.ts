@@ -1,5 +1,6 @@
 import type { NormalizedBookMetadata, ProviderErrorCategory } from "@/types";
 import { cleanEnvKey } from "@/lib/ai/config";
+import { sanitizeAuthorCandidates } from "@/lib/metadata/fieldGuards";
 import {
   extractYear,
   matchesQueriedIsbn,
@@ -106,7 +107,8 @@ function mapGoogleVolumeToMetadata(
     fallbackIsbn10 ??
     null;
 
-  const authors = normalizeTextList(info.authors);
+  const publisherName = info.publisher?.trim() || null;
+  const authors = sanitizeAuthorCandidates(info.authors ?? [], { publisherName }).authors;
   const categories = normalizeTextList(info.categories);
   const publisherYear = extractYear(info.publishedDate);
   const pageCount =
@@ -115,13 +117,28 @@ function mapGoogleVolumeToMetadata(
     info.imageLinks?.thumbnail ?? info.imageLinks?.smallThumbnail ?? null
   );
 
+  // Extract explicit edition label only if clearly present in subtitle or title parenthetical
+  let edition: string | null = null;
+  const edFromSubtitle = (info.subtitle ?? "").match(
+    /\b((?:\d{1,2}(?:st|nd|rd|th)|first|second|third|fourth|fifth|revised)\s+edition)\b/i
+  );
+  const edFromTitleSuffix = info.title.match(
+    /(?:\(|,\s*)((?:\d{1,2}(?:st|nd|rd|th)|first|second|third|fourth|fifth|revised)\s+edition)\)?\s*$/i
+  );
+  if (edFromSubtitle?.[1]) {
+    edition = edFromSubtitle[1].trim();
+  } else if (edFromTitleSuffix?.[1]) {
+    edition = edFromTitleSuffix[1].trim();
+  }
+
   const fieldSources: Record<string, "google_books"> = {
     title: "google_books",
   };
   if (info.subtitle) fieldSources.subtitle = "google_books";
   if (authors.length > 0) fieldSources.authors = "google_books";
-  if (info.publisher) fieldSources.publisher_name = "google_books";
+  if (publisherName) fieldSources.publisher_name = "google_books";
   if (publisherYear) fieldSources.publisher_year = "google_books";
+  if (edition) fieldSources.edition = "google_books";
   if (pageCount) fieldSources.page_count = "google_books";
   if (categories.length > 0) {
     fieldSources.subjects = "google_books";
@@ -136,9 +153,9 @@ function mapGoogleVolumeToMetadata(
     subtitle: info.subtitle?.trim() || null,
     authors,
     page_count: pageCount,
-    edition: null,
+    edition,
     volume: null,
-    publisher_name: info.publisher?.trim() || null,
+    publisher_name: publisherName,
     publisher_year: publisherYear,
     publisher_place: null,
     subjects: categories,

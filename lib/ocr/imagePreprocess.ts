@@ -126,15 +126,36 @@ export async function preprocessBookImage(
     const imgData = ocrCtx.getImageData(0, 0, outW, outH);
     const pixels = imgData.data;
 
-    let minLum = 255;
-    let maxLum = 0;
+    // Compute 1st–99th percentile luminance bounds so cover glares or dark borders don't crush text contrast
+    const hist = new Uint32Array(256);
     const lumArray = new Uint8ClampedArray(outW * outH);
 
     for (let i = 0, p = 0; i < pixels.length; i += 4, p++) {
       const lum = Math.round(0.299 * pixels[i] + 0.587 * pixels[i + 1] + 0.114 * pixels[i + 2]);
       lumArray[p] = lum;
-      if (lum < minLum) minLum = lum;
-      if (lum > maxLum) maxLum = lum;
+      hist[lum]++;
+    }
+
+    const totalPx = outW * outH;
+    const lowTarget = Math.floor(totalPx * 0.01);
+    const highTarget = Math.floor(totalPx * 0.99);
+    let cum = 0;
+    let minLum = 0;
+    let maxLum = 255;
+    for (let v = 0; v < 256; v++) {
+      cum += hist[v];
+      if (cum >= lowTarget) {
+        minLum = v;
+        break;
+      }
+    }
+    cum = 0;
+    for (let v = 255; v >= 0; v--) {
+      cum += hist[v];
+      if (totalPx - cum <= highTarget) {
+        maxLum = v;
+        break;
+      }
     }
 
     const sharpnessScore = computeLaplacianSharpness(lumArray, outW, outH);
@@ -151,9 +172,9 @@ export async function preprocessBookImage(
       );
     }
 
-    const range = Math.max(20, maxLum - minLum);
+    const range = Math.max(24, maxLum - minLum);
     for (let i = 0, p = 0; i < pixels.length; i += 4, p++) {
-      const stretched = ((lumArray[p] - minLum) / range) * 255;
+      const stretched = Math.min(255, Math.max(0, ((lumArray[p] - minLum) / range) * 255));
       const contrasted = Math.min(255, Math.max(0, (stretched - 128) * 1.25 + 128));
       pixels[i] = contrasted;
       pixels[i + 1] = contrasted;

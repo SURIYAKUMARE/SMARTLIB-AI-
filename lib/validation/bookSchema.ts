@@ -103,6 +103,28 @@ export const saveBookPayloadSchema = z.object({
   sourceReferences: z.array(z.any()).optional(),
   discoveryMethod: z.string().max(80).nullable().optional(),
   notApplicableFields: z.array(z.string().max(64)).optional().default([]),
+  editors: z.array(z.string().trim()).optional().default([]),
+  translators: z.array(z.string().trim()).optional().default([]),
+  seriesName: z.string().trim().max(250).nullable().optional(),
+  reprintYear: z.string().trim().max(16).nullable().optional(),
+  initialAiBaseline: z
+    .object({
+      title: z.string().nullable().optional(),
+      subtitle: z.string().nullable().optional(),
+      authors: z.array(z.string()).optional(),
+      publisherName: z.string().nullable().optional(),
+      publisherYear: z.string().nullable().optional(),
+      publisherPlace: z.string().nullable().optional(),
+      edition: z.string().nullable().optional(),
+      volume: z.string().nullable().optional(),
+      pageCount: z.union([z.number(), z.string()]).nullable().optional(),
+      isbn13: z.string().nullable().optional(),
+      subjects: z.array(z.string()).optional(),
+      keywords: z.array(z.string()).optional(),
+      source: z.string().nullable().optional(),
+    })
+    .nullable()
+    .optional(),
   rawScannedBarcode: z.string().nullable().optional(),
   detectedFormat: z.string().nullable().optional(),
   scannerMode: z.enum(["camera", "hardware", "manual", "bulk"]).optional().default("manual"),

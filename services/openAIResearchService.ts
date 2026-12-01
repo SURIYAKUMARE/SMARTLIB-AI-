@@ -4,6 +4,7 @@ import { getServerAiConfig } from "@/lib/ai/config";
 import { extractYear, normalizeTextList } from "@/lib/metadata/normalize";
 import { normalizeIsbn } from "@/services/isbnValidator";
 import { hasSupportingEvidence, sanitizeUntrustedText, verifyBarcodeCandidate } from "@/services/metadataVerifier";
+import { containsIsbnPattern, sanitizeAuthorCandidates } from "@/lib/metadata/fieldGuards";
 
 export interface OpenAIResearchResult {
   status: "found" | "partial_match" | "not_found" | "unavailable" | "api_error" | "skipped";
@@ -162,6 +163,8 @@ export async function researchBookWithOpenAI(options: {
     options.knownEdition ? `Edition: ${options.knownEdition}` : "",
     options.missingFields?.length ? `Missing Fields: ${options.missingFields.join(", ")}` : "",
     options.queries?.length ? `Search queries: ${options.queries.join(" | ")}` : "",
+    "Put ONLY the main book title in title (never author names, publishers, ISBNs, or promotional slogans). Preserve original spelling and non-English (e.g. Tamil/Hindi) script without translating.",
+    "Put ONLY primary authors in authors (never editors, translators, publishers, or years). Put the edition publication year (not reprint year) in publisherYear.",
     "Include supporting publisher, library catalogue, or bookseller URLs in sourceUrls.",
     options.isbn13 || options.isbn10 || options.rawBarcode
       ? "Set identified=false if web evidence does not confirm the exact edition/ISBN."
@@ -257,7 +260,7 @@ export async function researchBookWithOpenAI(options: {
     }
 
     const cleanTitle = sanitizeUntrustedText(d.title, 350);
-    if (!cleanTitle) {
+    if (!cleanTitle || containsIsbnPattern(cleanTitle)) {
       return { status: "not_found", metadata: null, sourceReferences: citations };
     }
 
@@ -266,10 +269,11 @@ export async function researchBookWithOpenAI(options: {
       : d.isbn10
         ? normalizeIsbn(d.isbn10)
         : null;
-    const authors = normalizeTextList(
-      d.authors.map((a) => sanitizeUntrustedText(a, 120) ?? "").filter(Boolean)
-    );
     const publisherName = sanitizeUntrustedText(d.publisherName, 200);
+    const authors = sanitizeAuthorCandidates(
+      d.authors.map((a) => sanitizeUntrustedText(a, 120) ?? "").filter(Boolean),
+      { publisherName }
+    ).authors;
     const publisherYear = extractYear(d.publisherYear ?? "");
     const publisherPlace = sanitizeUntrustedText(d.publisherPlace, 120);
     const edition = sanitizeUntrustedText(d.edition, 100);

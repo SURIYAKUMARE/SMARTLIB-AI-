@@ -15,6 +15,7 @@ import {
   BarChart3,
   Settings,
   Users,
+  ShieldAlert,
   Menu,
   X,
   PanelLeftClose,
@@ -49,6 +50,7 @@ const NAV_ITEMS: NavItem[] = [
   { label: "Scanner Test", href: "/scanner-test", icon: Wrench },
   { label: "Reports", href: "/reports", icon: BarChart3 },
   { label: "Settings", href: "/settings", icon: Settings },
+  { label: "Metadata Audit", href: "/audit", icon: ShieldAlert, adminOnly: true },
   { label: "User Management", href: "/users", icon: Users, adminOnly: true },
 ];
 

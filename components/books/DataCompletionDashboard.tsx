@@ -14,6 +14,9 @@ import {
   ArrowRightCircle,
   FileText,
   Receipt,
+  ShieldCheck,
+  RefreshCw,
+  Eye,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -21,11 +24,34 @@ import { computeDataCompletionSummary } from "@/services/missingFieldAssistant";
 import type {
   ExcelBookEntry,
   FieldProvenance,
+  FieldVerificationLabel,
   MetadataSource,
   OcrPageType,
   SourceReference,
+  TwoPassVerificationReport,
   VerificationStatus,
 } from "@/types";
+
+const EVIDENCE_ROWS: Array<{
+  label: string;
+  entryKey: keyof ExcelBookEntry;
+  provKey: string;
+}> = [
+  { label: "Title", entryKey: "title", provKey: "title" },
+  { label: "Sub-Title", entryKey: "subTitle", provKey: "subtitle" },
+  { label: "Author 1", entryKey: "author1", provKey: "authors" },
+  { label: "Auth 2", entryKey: "auth2", provKey: "authors" },
+  { label: "Auth 3", entryKey: "auth3", provKey: "authors" },
+  { label: "ISBN 13", entryKey: "isbn13", provKey: "isbn_13" },
+  { label: "Publisher Name", entryKey: "publisherName", provKey: "publisher_name" },
+  { label: "Publisher Year", entryKey: "publisherYear", provKey: "publisher_year" },
+  { label: "Publisher Place", entryKey: "publisherPlace", provKey: "publisher_place" },
+  { label: "Edition", entryKey: "edition", provKey: "edition" },
+  { label: "Volume", entryKey: "volume", provKey: "volume" },
+  { label: "Page", entryKey: "page", provKey: "page_count" },
+  { label: "Subject Name", entryKey: "subjectName", provKey: "subjects" },
+  { label: "Keyword", entryKey: "keyword", provKey: "keywords" },
+];
 
 export function DataCompletionDashboard({
   entry,
@@ -36,10 +62,16 @@ export function DataCompletionDashboard({
   notApplicableFields = [],
   researchingMissing = false,
   deepResearching = false,
+  reanalyzing = false,
+  verifyingTitleAuthors = false,
   saving = false,
+  verificationReport,
+  fieldEvidence = {},
   onFindMissingDetails,
   onDeepResearch,
   onRetryFailedSources,
+  onReanalyzeBook,
+  onVerifyTitleAndAuthors,
   onRequestPhotoCapture,
   onVerifyAndSave,
   onSaveAndNext,
@@ -52,15 +84,30 @@ export function DataCompletionDashboard({
   notApplicableFields?: string[];
   researchingMissing?: boolean;
   deepResearching?: boolean;
+  reanalyzing?: boolean;
+  verifyingTitleAuthors?: boolean;
   saving?: boolean;
+  verificationReport?: TwoPassVerificationReport | null;
+  fieldEvidence?: Record<
+    string,
+    {
+      originalOcrText?: string;
+      sourcePage?: OcrPageType;
+      evidence?: string;
+      status?: FieldVerificationLabel;
+    }
+  >;
   onFindMissingDetails: (missingLabels: string[]) => void;
   onDeepResearch: () => void;
   onRetryFailedSources?: () => void;
+  onReanalyzeBook?: () => void;
+  onVerifyTitleAndAuthors?: () => void;
   onRequestPhotoCapture?: (pageType: OcrPageType) => void;
   onVerifyAndSave?: () => void;
   onSaveAndNext?: () => void;
 }) {
   const [showSourcesDrawer, setShowSourcesDrawer] = React.useState(false);
+  const [showEvidenceDrawer, setShowEvidenceDrawer] = React.useState(false);
   const summary = React.useMemo(
     () =>
       computeDataCompletionSummary({
@@ -177,6 +224,47 @@ export function DataCompletionDashboard({
             <ExternalLink className="h-3.5 w-3.5" />
             <span>View Information Sources ({sourceReferences.length})</span>
           </Button>
+          {onReanalyzeBook && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={reanalyzing || verifyingTitleAuthors || saving}
+              onClick={onReanalyzeBook}
+            >
+              {reanalyzing ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#065F46]" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5 text-[#065F46]" />
+              )}
+              <span>Re-Analyze Book</span>
+            </Button>
+          )}
+          {onVerifyTitleAndAuthors && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={verifyingTitleAuthors || reanalyzing || saving}
+              onClick={onVerifyTitleAndAuthors}
+            >
+              {verifyingTitleAuthors ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#065F46]" />
+              ) : (
+                <ShieldCheck className="h-3.5 w-3.5 text-[#065F46]" />
+              )}
+              <span>Verify Title and Authors</span>
+            </Button>
+          )}
+          <Button
+            type="button"
+            size="sm"
+            variant="secondary"
+            onClick={() => setShowEvidenceDrawer((v) => !v)}
+          >
+            <Eye className="h-3.5 w-3.5" />
+            <span>View Evidence</span>
+          </Button>
           {onVerifyAndSave && (
             <Button
               type="button"
@@ -239,6 +327,108 @@ export function DataCompletionDashboard({
               ))}
             </ul>
           )}
+        </div>
+      )}
+
+      {showEvidenceDrawer && (
+        <div className="rounded-lg border border-emerald-200 bg-slate-50 p-3 space-y-2.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="font-semibold text-[#0F172A]">
+              Field-Level Extraction Evidence &amp; Verification Status
+            </p>
+            {verificationReport && (
+              <Badge variant={verificationReport.verified ? "success" : "warning"}>
+                Pass 2 Verifier ({verificationReport.verifierProvider}):{" "}
+                {verificationReport.verified ? "Verified" : "Needs review"}
+              </Badge>
+            )}
+          </div>
+          <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white">
+            <table className="w-full text-left text-[11px]">
+              <thead className="bg-slate-50 text-[#475569] border-b border-slate-200">
+                <tr>
+                  <th className="px-2.5 py-1.5 font-semibold">Field</th>
+                  <th className="px-2.5 py-1.5 font-semibold">Extracted Value</th>
+                  <th className="px-2.5 py-1.5 font-semibold">Original OCR / Text</th>
+                  <th className="px-2.5 py-1.5 font-semibold">Supporting Evidence</th>
+                  <th className="px-2.5 py-1.5 font-semibold">Verification State</th>
+                  <th className="px-2.5 py-1.5 font-semibold">Conflict</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {EVIDENCE_ROWS.map((row) => {
+                  const val = String(entry[row.entryKey] ?? "").trim();
+                  const prov = fieldProvenance[row.provKey];
+                  const ev = fieldEvidence[row.provKey] ?? fieldEvidence[row.entryKey];
+                  const src = fieldSources[row.provKey];
+                  const isNa = !val && notApplicableFields.includes(row.entryKey);
+                  let stateLabel: FieldVerificationLabel = "Missing";
+                  if (isNa) {
+                    stateLabel = "Not applicable";
+                  } else if (prov?.verificationLabel) {
+                    stateLabel = prov.verificationLabel;
+                  } else if (ev?.status) {
+                    stateLabel = ev.status;
+                  } else if (val && verificationStatus === "verified") {
+                    stateLabel = "Verified";
+                  } else if (val && (src === "ocr" || src === "gemini_vision" || src === "openai_vision" || src === "ocr_merged")) {
+                    stateLabel = "Extracted from image";
+                  } else if (val && src && src !== "manual") {
+                    stateLabel = "Online match";
+                  } else if (val) {
+                    stateLabel = "Needs review";
+                  }
+
+                  const conflictLabel =
+                    prov?.conflictStatus === "conflicting"
+                      ? "Conflict"
+                      : prov?.conflictStatus === "resolved"
+                        ? "Resolved"
+                        : "None";
+
+                  return (
+                    <tr key={row.entryKey}>
+                      <td className="px-2.5 py-1.5 font-medium text-[#0F172A]">{row.label}</td>
+                      <td className="px-2.5 py-1.5 text-[#0F172A]">{val || "—"}</td>
+                      <td className="px-2.5 py-1.5 font-mono text-[#475569] max-w-[180px] truncate">
+                        {prov?.originalOcrText || ev?.originalOcrText || "—"}
+                      </td>
+                      <td className="px-2.5 py-1.5 text-[#475569]">
+                        <span>{prov?.evidence || ev?.evidence || (src ? `Source: ${src}` : "—")}</span>
+                        {prov?.sourceUrl && (
+                          <a
+                            href={prov.sourceUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="ml-1.5 text-[#065F46] hover:underline"
+                          >
+                            Link
+                          </a>
+                        )}
+                      </td>
+                      <td className="px-2.5 py-1.5">
+                        <Badge
+                          variant={
+                            stateLabel === "Verified"
+                              ? "success"
+                              : stateLabel === "Needs review"
+                                ? "warning"
+                                : stateLabel === "Online match" || stateLabel === "Extracted from image"
+                                  ? "info"
+                                  : "secondary"
+                          }
+                          className="text-[10px]"
+                        >
+                          {stateLabel}
+                        </Badge>
+                      </td>
+                      <td className="px-2.5 py-1.5 text-[#475569]">{conflictLabel}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
 

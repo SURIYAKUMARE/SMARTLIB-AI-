@@ -565,4 +565,308 @@ test.describe("SmartLib AI UI & Responsive Verification", () => {
     });
     await expect(page.getByText("No book records matched")).toBeVisible();
   });
+
+  test("Scan History supports Clear Filters, single delete, Delete Selected, and Clear & Delete All", async ({
+    page,
+  }) => {
+    let scanRows = [
+      {
+        id: "scan-e2e-1",
+        accession_number: "000301",
+        raw_barcode: "9780134685991",
+        normalized_isbn_13: "9780134685991",
+        book_title: "Effective Java",
+        scanner_mode: "hardware",
+        metadata_source: "google_books",
+        scan_result: "saved",
+        staff_name: "Admin",
+        scanned_at: "2026-12-01T10:00:00Z",
+      },
+      {
+        id: "scan-e2e-2",
+        accession_number: "000302",
+        raw_barcode: "9780132350884",
+        normalized_isbn_13: "9780132350884",
+        book_title: "Clean Code",
+        scanner_mode: "manual",
+        metadata_source: "open_library",
+        scan_result: "matched",
+        staff_name: "Admin",
+        scanned_at: "2026-12-01T10:05:00Z",
+      },
+    ];
+
+    const deletePayloads: Array<Record<string, unknown>> = [];
+    await page.route("**/api/scans**", async (route) => {
+      const req = route.request();
+      const url = req.url();
+      if (req.method() === "DELETE") {
+        if (url.match(/\/api\/scans\/[^?]+$/)) {
+          const id = url.split("/api/scans/")[1];
+          deletePayloads.push({ action: "delete_single", id });
+          scanRows = scanRows.filter((s) => s.id !== id);
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({ success: true, deletedId: id }),
+          });
+          return;
+        }
+        const body = req.postDataJSON() as Record<string, unknown>;
+        deletePayloads.push(body);
+        if (body.action === "delete_selected") {
+          const ids = new Set((body.ids as string[]) ?? []);
+          scanRows = scanRows.filter((s) => !ids.has(s.id));
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({ success: true, deletedCount: ids.size }),
+          });
+          return;
+        }
+        if (body.action === "delete_all") {
+          const cnt = scanRows.length;
+          scanRows = [];
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({ success: true, deletedCount: cnt }),
+          });
+          return;
+        }
+      }
+
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          items: scanRows,
+          total: scanRows.length,
+          page: 1,
+          pageSize: 30,
+          totalPages: scanRows.length > 0 ? 1 : 0,
+        }),
+      });
+    });
+
+    await page.goto("/history");
+    await expect(page.getByText("Effective Java")).toBeVisible();
+    await expect(page.getByText("Clean Code")).toBeVisible();
+
+    // Clear Filters
+    const searchBox = page.getByPlaceholder(/Search Accession #, Barcode/i);
+    await searchBox.fill("Java");
+    await expect(page.getByRole("button", { name: /Clear Filters/i })).toBeVisible();
+    await page.getByRole("button", { name: /Clear Filters/i }).click();
+    await expect(searchBox).toHaveValue("");
+
+    // Select 1 scan row -> Delete Selected
+    await page.getByLabel("Select scan 000301").click();
+    await page.getByRole("button", { name: /Delete Selected \(1\)/i }).click();
+    await page.getByRole("button", { name: /Confirm Delete Selected \(1\)/i }).click();
+
+    await expect.poll(() => deletePayloads.length).toBeGreaterThanOrEqual(1);
+    expect(deletePayloads[0]).toEqual({
+      action: "delete_selected",
+      ids: ["scan-e2e-1"],
+    });
+    await expect(page.getByText("Clean Code")).toBeVisible();
+
+    // Clear & Delete All
+    await page.getByRole("button", { name: /Clear & Delete All/i }).click();
+    await page.getByLabel("Type DELETE ALL scan history").fill("DELETE ALL");
+    await page.getByRole("button", { name: /^Delete All Scan History$/i }).click();
+
+    await expect.poll(() => deletePayloads.length).toBeGreaterThanOrEqual(2);
+    expect(deletePayloads[1]).toEqual({
+      action: "delete_all",
+      confirmText: "DELETE ALL",
+    });
+    await expect(page.getByText("No scan events recorded")).toBeVisible();
+  });
+
+  test("Admin Metadata Audit workflow: inspects flagged anomalies, previews side-by-side proposal, and requires explicit approval before applying", async ({
+    page,
+  }) => {
+    let appliedCount = 0;
+
+    await page.route("**/api/admin/metadata-audit**", async (route) => {
+      const req = route.request();
+      if (req.method() === "GET") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            totalScanned: 2,
+            flaggedCount: appliedCount > 0 ? 0 : 1,
+            highSeverityCount: appliedCount > 0 ? 0 : 1,
+            outdatedCount: appliedCount > 0 ? 0 : 1,
+            records:
+              appliedCount > 0
+                ? []
+                : [
+                    {
+                      copyId: "audit-copy-1",
+                      bookId: "audit-book-1",
+                      accessionNumber: "000909",
+                      rawScannedBarcode: "9780134685991",
+                      verificationStatus: "pending_verification",
+                      metadataSource: "ocr",
+                      extractionVersion: "legacy-v1",
+                      issues: [
+                        {
+                          code: "author_as_title",
+                          severity: "high",
+                          field: "title",
+                          message:
+                            'Title ("Joshua Bloch") is identical to Author ("Joshua Bloch").',
+                        },
+                      ],
+                      extraAuthors: [],
+                      currentEntry: {
+                        accessionNumber: "000909",
+                        title: "Joshua Bloch",
+                        subTitle: "",
+                        author1: "Joshua Bloch",
+                        auth2: "",
+                        auth3: "",
+                        callNumber: "005.133 BLO",
+                        page: "416",
+                        price: "650.00",
+                        edition: "3rd Edition",
+                        volume: "",
+                        dateOfEntry: "2026-10-01",
+                        isbn13: "9780134685991",
+                        publisherName: "Addison-Wesley",
+                        publisherYear: "2018",
+                        publisherPlace: "Boston",
+                        subjectName: "Java",
+                        keyword: "Java",
+                        department: "CSE",
+                        location: "Main",
+                        bookType: "Book",
+                        billNumber: "INV-909",
+                        billDate: "2026-09-28",
+                        state: "Good",
+                      },
+                    },
+                  ],
+          }),
+        });
+        return;
+      }
+
+      const body = req.postDataJSON() as Record<string, unknown>;
+      if (body.action === "reanalyze") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            proposal: {
+              copyId: "audit-copy-1",
+              bookId: "audit-book-1",
+              accessionNumber: "000909",
+              canAutoApply: false,
+              warnings: [],
+              sourceReferences: [
+                {
+                  provider: "library_of_congress",
+                  label: "Library of Congress",
+                  url: "https://loc.gov/item/9780134685991",
+                  retrievedAt: "2026-12-01T00:00:00Z",
+                },
+              ],
+              changedFields: [
+                {
+                  field: "title",
+                  label: "Title",
+                  oldValue: "Joshua Bloch",
+                  proposedValue: "Effective Java",
+                  evidence: "Verified via Library of Congress ISBN 9780134685991",
+                  sourceUrl: "https://loc.gov/item/9780134685991",
+                },
+              ],
+              currentEntry: {
+                accessionNumber: "000909",
+                title: "Joshua Bloch",
+                subTitle: "",
+                author1: "Joshua Bloch",
+                auth2: "",
+                auth3: "",
+                callNumber: "005.133 BLO",
+                page: "416",
+                price: "650.00",
+                edition: "3rd Edition",
+                volume: "",
+                dateOfEntry: "2026-10-01",
+                isbn13: "9780134685991",
+                publisherName: "Addison-Wesley",
+                publisherYear: "2018",
+                publisherPlace: "Boston",
+                subjectName: "Java",
+                keyword: "Java",
+                department: "CSE",
+                location: "Main",
+                bookType: "Book",
+                billNumber: "INV-909",
+                billDate: "2026-09-28",
+                state: "Good",
+              },
+              proposedEntry: {
+                accessionNumber: "000909",
+                title: "Effective Java",
+                subTitle: "",
+                author1: "Joshua Bloch",
+                auth2: "",
+                auth3: "",
+                callNumber: "005.133 BLO",
+                page: "416",
+                price: "650.00",
+                edition: "3rd Edition",
+                volume: "",
+                dateOfEntry: "2026-10-01",
+                isbn13: "9780134685991",
+                publisherName: "Addison-Wesley",
+                publisherYear: "2018",
+                publisherPlace: "Boston",
+                subjectName: "Java",
+                keyword: "Java",
+                department: "CSE",
+                location: "Main",
+                bookType: "Book",
+                billNumber: "INV-909",
+                billDate: "2026-09-28",
+                state: "Good",
+              },
+            },
+          }),
+        });
+        return;
+      }
+
+      if (body.action === "apply") {
+        appliedCount++;
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ success: true }),
+        });
+      }
+    });
+
+    await page.goto("/audit");
+    await expect(page.getByText(/Metadata Audit & Cleanup/i)).toBeVisible();
+    await expect(page.getByText("000909")).toBeVisible();
+    await expect(page.getByText("Author in Title")).toBeVisible();
+
+    await page.getByRole("button", { name: /Re-Analyze & Review/i }).click();
+    await expect(
+      page.getByText(/Side-by-Side Correction Review — Accession #000909/i)
+    ).toBeVisible();
+    await expect(page.getByText("Effective Java")).toBeVisible();
+
+    await page.getByRole("button", { name: /Approve & Save Correction/i }).click();
+    await expect.poll(() => appliedCount).toBe(1);
+    await expect(page.getByText(/No matching anomalies detected/i)).toBeVisible();
+  });
 });

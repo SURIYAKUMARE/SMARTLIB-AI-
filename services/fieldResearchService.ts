@@ -15,11 +15,14 @@ import {
 import { generateFieldLevelQueries } from "@/services/searchQueryGenerator";
 import { lookupGoogleBooksByIsbn, searchGoogleBooks } from "@/services/googleBooksService";
 import { lookupOpenLibraryByIsbn, searchOpenLibrary } from "@/services/openLibraryService";
-import { lookupInternetArchiveByIsbn } from "@/services/internetArchiveService";
+import { lookupInternetArchiveByIsbn, searchInternetArchive } from "@/services/internetArchiveService";
 import {
   lookupCrossrefByIsbn,
   lookupLibraryOfCongressByIsbn,
+  searchCrossref,
 } from "@/services/libraryCatalogService";
+import { applyPermanentCorrectionMemory } from "@/services/correctionMemoryService";
+import { METADATA_EXTRACTION_VERSION } from "@/lib/metadata/fieldGuards";
 import { lookupWorldCatByIsbn } from "@/services/worldCatService";
 import { lookupIsbndbByIsbn } from "@/services/isbndbService";
 import { searchBooksWithGoogleSearch } from "@/services/googleSearchService";
@@ -233,11 +236,18 @@ export async function researchMissingBookFields(
         publisher: req.publisherName ?? undefined,
         edition: req.edition ?? undefined,
       };
-      const [gbTxt, olTxt] = await Promise.all([
+      const [gbTxt, olTxt, crTxt, iaTxt] = await Promise.all([
         searchGoogleBooks(textQuery, "general", filters),
         searchOpenLibrary(textQuery, "general", filters),
+        searchCrossref(textQuery, "general"),
+        searchInternetArchive(textQuery, "general"),
       ]);
-      for (const item of [...gbTxt.results, ...olTxt.results]) {
+      for (const item of [
+        ...gbTxt.results,
+        ...olTxt.results,
+        ...crTxt.results,
+        ...iaTxt.results,
+      ]) {
         acceptSameEdition(item);
       }
     }
@@ -360,10 +370,23 @@ export async function researchMissingBookFields(
   }
 
   const aggregated = aggregateDiscoveryMetadata(accepted);
+  let finalMerged = aggregated.metadata;
+  if (finalMerged) {
+    const { metadata: corrected } = await applyPermanentCorrectionMemory({
+      metadata: finalMerged,
+      isbn13: finalMerged.isbn_13 ?? req.isbn13,
+      edition: finalMerged.edition ?? req.edition,
+      supabase: req.supabase,
+    });
+    finalMerged = {
+      ...corrected,
+      extractionVersion: corrected.extractionVersion ?? METADATA_EXTRACTION_VERSION,
+    };
+  }
   return {
     foundNewFields: accepted.length > (req.existingMetadata ? 1 : 0),
-    mergedMetadata: aggregated.metadata,
-    fieldProvenance: aggregated.fieldProvenance,
+    mergedMetadata: finalMerged,
+    fieldProvenance: finalMerged?.fieldProvenance ?? aggregated.fieldProvenance,
     sourceReferences: aggregated.sourceReferences,
     queriesExecuted: queries,
     providerStatuses,
