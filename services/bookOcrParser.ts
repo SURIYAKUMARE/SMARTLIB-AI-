@@ -13,6 +13,7 @@ import {
   METADATA_EXTRACTION_VERSION,
   containsIsbnPattern,
   detectScriptLanguage,
+  looksLikeAddressOrContact,
   looksLikeCopyrightOrNoise,
   looksLikeNonAuthorRoleCredit,
   looksLikePriceOrMrp,
@@ -372,7 +373,7 @@ function buildClassifiedLines(page: OcrPageInput): ClassifiedLine[] {
 
     if (/^\d+$/.test(t) || t.length < 2) {
       continue;
-    } else if (/^https?:\/\/|^www\./i.test(t)) {
+    } else if (looksLikeAddressOrContact(t)) {
       continue;
     } else if (containsIsbnPattern(t)) {
       role = "isbn";
@@ -690,8 +691,15 @@ function extractSemanticTitleAuthorsAndRoles(pages: OcrPageInput[]): {
 
         let rawTitleText = topPick.line.text;
         let rawSubtitleText: string | null = null;
+        const previousCandidate = scored.find((s) => s.idx === topPick.idx - 1);
+        const precedingTitleWord = previousCandidate && previousCandidate.authorScore < 25 &&
+          /^[A-Z]{3,}$/.test(previousCandidate.line.text) && /^[A-Z]{3,}$/.test(rawTitleText) &&
+          previousCandidate.line.height / Math.max(1, topPick.line.height) >= 0.8 &&
+          previousCandidate.line.height / Math.max(1, topPick.line.height) <= 1.25;
+        if (precedingTitleWord) rawTitleText = `${previousCandidate.line.text} ${rawTitleText}`;
         const nextCandidate = scored.find((s) => s.idx === topPick.idx + 1);
         if (
+          !precedingTitleWord &&
           nextCandidate &&
           nextCandidate.authorScore < 25 &&
           nextCandidate.line.role === "candidate"

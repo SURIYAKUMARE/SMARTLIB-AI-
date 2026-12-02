@@ -306,6 +306,7 @@ export function BookPhotoScanner({
     ready: PhotoStepState;
     editionDetail?: string;
     visionDetail?: string;
+    geminiQuotaLimited?: boolean;
   }>({
     ocr: "waiting",
     vision: "waiting",
@@ -570,7 +571,8 @@ export function BookPhotoScanner({
           mapState(pMap.get("google_books")) === "skipped"
             ? mapState(pMap.get("google_search"))
             : mapState(pMap.get("google_books")),
-        gemini: mapState(pMap.get("gemini_research")),
+        gemini: pMap.get("gemini_research") === "quota_exceeded" ? "skipped" : mapState(pMap.get("gemini_research")),
+        geminiQuotaLimited: pMap.get("gemini_research") === "quota_exceeded",
         openai: mapState(pMap.get("openai_research")),
         missingInfo: cands.length > 0 ? "done" : "skipped",
         editionVerify: top ? "done" : "skipped",
@@ -1541,6 +1543,9 @@ export function BookPhotoScanner({
           <p className="text-xs font-semibold text-[#0F172A]">
             Real-Time AI Book Identification Status
           </p>
+          {runtimeSteps.geminiQuotaLimited && (
+            <p className="text-xs text-amber-900">Gemini web search reached its quota. Photo text recognition and catalogue matches are still available.</p>
+          )}
           <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3 text-[11px]">
             {(
               [

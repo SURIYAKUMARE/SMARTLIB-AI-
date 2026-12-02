@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { normalizeBookFieldValue } from "@/lib/excel/constants";
+import { looksLikeAddressOrContact } from "@/lib/metadata/fieldGuards";
 
 const missingAsEmpty = (value: unknown) => typeof value === "string" ? normalizeBookFieldValue(value) : value;
 const textField = (max: number) => z.preprocess(missingAsEmpty, z.string().max(max).default(""));
@@ -20,7 +21,8 @@ export const bookEntryFormSchema = z.object({
       /^[A-Za-z0-9][A-Za-z0-9\-_/.]{0,63}$/,
       "Use letters, numbers, or - _ / . (must start with letter or digit)"
     ),
-  title: z.preprocess(missingAsEmpty, z.string().min(1, "Title is required").max(500)),
+  title: z.preprocess(missingAsEmpty, z.string().min(1, "Title is required").max(500)
+    .refine((value) => !looksLikeAddressOrContact(value), "Enter the printed book title instead of an address or contact line.")),
   subTitle: textField(500),
   author1: textField(200),
   auth2: textField(200),

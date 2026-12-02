@@ -113,11 +113,13 @@ export async function researchBookWithGemini(options: {
     .join("\n");
 
   try {
+    const deadline = AbortSignal.timeout(15_000);
+    const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
     const res = await callGeminiGenerateContent({
       apiKey: cfg.geminiApiKey,
       primaryModel: cfg.geminiModel,
-      signal: options.signal,
-      timeoutMs: 16_000,
+      signal,
+      timeoutMs: 12_000,
       buildBody: () => ({
         contents: [{ parts: [{ text: prompt }] }],
         // Note: Do NOT set responseMimeType: "application/json" alongside google_search grounding tool

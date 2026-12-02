@@ -55,6 +55,13 @@ export function looksLikeCopyrightOrNoise(text?: string | null): boolean {
   return COPYRIGHT_NOISE_RX.test(text.trim());
 }
 
+export function looksLikeAddressOrContact(text?: string | null): boolean {
+  if (!text) return false;
+  const line = text.trim().replace(/^[|¦\s]+/, "");
+  return /^(?:address|p\.?\s*o\.?\s+box|pin\s*code|postal\s*code|tel(?:ephone)?\.?|phone|mobile|e-?mail|website)\s*[:.#]|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|^https?:\/\/|^www\./iu.test(line) ||
+    /^\p{L}[\p{L}\p{M}.'’ (),/-]{1,64}(?:\s+|\s*[-–—,:]\s*)\d{3}[\s-]?\d{3}(?:[\s.,;|]+)?$/u.test(line);
+}
+
 export function looksLikePublisherOrOrg(text?: string | null): boolean {
   if (!text) return false;
   return PUBLISHER_INDICATOR_RX.test(text.trim());
@@ -134,6 +141,7 @@ export function sanitizeAuthorCandidates(
       containsIsbnPattern(withoutPrefix) ||
       looksLikePriceOrMrp(withoutPrefix) ||
       looksLikeCopyrightOrNoise(withoutPrefix) ||
+      looksLikeAddressOrContact(withoutPrefix) ||
       looksLikePromotionalSlogan(withoutPrefix)
     ) {
       rejectedAsInvalidToken.push(withoutPrefix);
@@ -311,6 +319,14 @@ export function inspectMetadataAnomalies(input: {
         severity: "error",
         code: "unsupported_claim",
         message: "Title field contains promotional slogan, price, or copyright notice instead of main title.",
+      });
+    }
+    if (looksLikeAddressOrContact(title)) {
+      issues.push({
+        field: "title",
+        severity: "error",
+        code: "unsupported_claim",
+        message: "Title appears to be an address or contact line. Use the printed book title.",
       });
     }
   }

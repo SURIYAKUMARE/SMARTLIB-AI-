@@ -56,6 +56,20 @@ describe("SmartLib AI Book Identification & Verification Pipeline (v2.0)", () =>
     expect(extraction.publisherYear?.value).toBe("2021");
   });
 
+  it("rejects the Chennai postal-address title and uses the corroborated book title", () => {
+    const result = parseOcrBookPages([
+      { pageType: "title_page", text: "| Chennai - 601 204.\nDepartment of Management", confidence: 96, rotationApplied: 0 },
+      { pageType: "copyright_page", text: "BUSINESS ANALYTICS\nFirst Edition: 2024\nISBN 978-81-961882-9-0", confidence: 91, rotationApplied: 0 },
+      { pageType: "back_cover", text: "15 Business Analytics Dr. S. Padma Priya", confidence: 89, rotationApplied: 0 },
+    ]);
+    expect(result.title?.value).toBe("BUSINESS ANALYTICS");
+    expect(result.authors).toEqual(["Dr. S. Padma Priya"]);
+    expect(inspectMetadataAnomalies({ title: "| Chennai - 601 204." })).toEqual(expect.arrayContaining([
+      expect.objectContaining({ field: "title", severity: "error" }),
+    ]));
+    expect(inspectMetadataAnomalies({ title: "Chennai" })).toEqual([]);
+  });
+
   it("uses the corrected printed title and preserves page roles when reparsing edited OCR", () => {
     const result = parseEditedBookOcr(
       "[BACK_COVER]\nOther Books\n[DOCUMENT]\n" +

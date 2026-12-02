@@ -184,8 +184,8 @@ export async function listAvailableGeminiModels(
 
   try {
     const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`,
-      { signal: signal ?? AbortSignal.timeout(6_000), cache: "no-store" }
+      "https://generativelanguage.googleapis.com/v1beta/models",
+      { headers: { "x-goog-api-key": apiKey }, signal: signal ?? AbortSignal.timeout(6_000), cache: "no-store" }
     );
     if (!res.ok) return [];
     const body = (await res.json()) as {
@@ -270,7 +270,7 @@ export async function callGeminiGenerateContent(options: {
       lastModel = model;
       const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
         model
-      )}:generateContent?key=${encodeURIComponent(options.apiKey)}`;
+      )}:generateContent`;
 
       const schemaModes = options.stripSchemaOn400 ? [true, false] : [true];
       let tryNextModel = false;
@@ -285,7 +285,7 @@ export async function callGeminiGenerateContent(options: {
         try {
           const res = await fetch(endpoint, {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: { "Content-Type": "application/json", "x-goog-api-key": options.apiKey },
             signal: controller.signal,
             body: JSON.stringify(options.buildBody({ useSchema })),
             cache: "no-store",

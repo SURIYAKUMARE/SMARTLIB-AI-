@@ -10,6 +10,7 @@ import {
   containsIsbnPattern,
   detectScriptLanguage,
   looksLikeCopyrightOrNoise,
+  looksLikeAddressOrContact,
   looksLikePriceOrMrp,
   looksLikePromotionalSlogan,
   sanitizeAuthorCandidates,
@@ -352,7 +353,8 @@ function normalizeVisionPayload(
     (containsIsbnPattern(cleanTitle) ||
       looksLikePriceOrMrp(cleanTitle) ||
       looksLikePromotionalSlogan(cleanTitle) ||
-      looksLikeCopyrightOrNoise(cleanTitle))
+      looksLikeCopyrightOrNoise(cleanTitle) ||
+      looksLikeAddressOrContact(cleanTitle))
   ) {
     cleanTitle = null;
   }
