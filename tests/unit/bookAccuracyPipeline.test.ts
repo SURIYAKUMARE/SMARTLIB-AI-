@@ -11,6 +11,7 @@ import {
   normalizeGeminiModelName,
 } from "@/services/geminiClient";
 import { verifyBookMetadataTwoPass } from "@/services/bookVerificationAgent";
+import { researchBookWithGemini } from "@/services/geminiResearchService";
 import { aggregateDiscoveryMetadata } from "@/services/metadataMergeService";
 import { evaluateEditionMatch } from "@/services/metadataVerifier";
 import { searchOnlineAfterPhotoCapture } from "@/services/bookDiscoveryEngine";
@@ -34,6 +35,26 @@ describe("SmartLib AI Book Identification & Verification Pipeline (v2.0)", () =>
   beforeEach(() => {
     delete process.env.GEMINI_API_KEY;
     delete process.env.OPENAI_API_KEY;
+  });
+
+  it("backs off grounded search on 429 and resumes after Google's retry delay", async () => {
+    process.env.GEMINI_API_KEY = "test-grounding-cooldown-key";
+    const now = vi.spyOn(Date, "now").mockReturnValue(10_000);
+    const google = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: { status: "RESOURCE_EXHAUSTED" } }), {
+        status: 429,
+        headers: { "Retry-After": "45" },
+      }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ candidates: [] }), { status: 200 }));
+
+    const query = { isbn13: "9788196188290" };
+    expect(await researchBookWithGemini(query)).toMatchObject({ status: "api_error", httpStatus: 429 });
+    now.mockReturnValue(54_999);
+    expect(await researchBookWithGemini(query)).toMatchObject({ status: "skipped", httpStatus: 429 });
+    expect(google).toHaveBeenCalledTimes(1);
+    now.mockReturnValue(55_000);
+    expect(await researchBookWithGemini(query)).toMatchObject({ status: "not_found" });
+    expect(google).toHaveBeenCalledTimes(2);
   });
 
   afterEach(() => {

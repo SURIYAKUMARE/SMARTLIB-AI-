@@ -1,5 +1,7 @@
 import { z } from "zod";
-import type { NormalizedBookMetadata, ProviderErrorCategory, SourceReference } from "@/types";
+import { createHash } from "node:crypto";
+import type { SupabaseClient } from "@supabase/supabase-js";
+import type { AiOperatingMode, NormalizedBookMetadata, ProviderErrorCategory, SourceReference } from "@/types";
 import { getServerAiConfig } from "@/lib/ai/config";
 import { callGeminiGenerateContent } from "@/services/geminiClient";
 import { extractYear, normalizeTextList } from "@/lib/metadata/normalize";
@@ -16,6 +18,52 @@ export interface GeminiResearchResult {
   errorCategory?: ProviderErrorCategory;
   modelUsed?: string;
   error?: string;
+}
+
+const GROUNDING_COOLDOWN_OPERATION = "grounding_cooldown";
+const DEFAULT_GROUNDING_COOLDOWN_MS = 90_000;
+let localGroundingCooldown: { scope: string; until: number } | undefined;
+
+async function readGroundingCooldown(scope: string, supabase?: SupabaseClient | null): Promise<number> {
+  if (localGroundingCooldown?.scope === scope && localGroundingCooldown.until > Date.now()) {
+    return localGroundingCooldown.until;
+  }
+  if (!supabase) return 0;
+  try {
+    const { data } = await supabase.from("provider_usage_logs")
+      .select("query_summary")
+      .eq("provider", "gemini_research")
+      .eq("operation", GROUNDING_COOLDOWN_OPERATION)
+      .like("query_summary", `${scope}:%`)
+      .order("created_at", { ascending: false })
+      .limit(1)
+      .abortSignal(AbortSignal.timeout(2_500))
+      .maybeSingle();
+    const until = Number(data?.query_summary?.slice(scope.length + 1));
+    if (Number.isFinite(until) && until > Date.now()) {
+      localGroundingCooldown = { scope, until };
+      return until;
+    }
+  } catch {
+    // The process-local cooldown remains usable if the shared log is unavailable.
+  }
+  return 0;
+}
+
+async function recordGroundingCooldown(scope: string, until: number, context?: { supabase?: SupabaseClient | null; mode: AiOperatingMode }): Promise<void> {
+  localGroundingCooldown = { scope, until };
+  if (!context?.supabase) return;
+  try {
+    await context.supabase.from("provider_usage_logs").insert({
+      provider: "gemini_research",
+      mode: context.mode,
+      operation: GROUNDING_COOLDOWN_OPERATION,
+      query_summary: `${scope}:${until}`,
+      status: "quota_exceeded",
+    }).abortSignal(AbortSignal.timeout(2_500));
+  } catch {
+    // The current instance can still back off using the process-local cooldown.
+  }
 }
 
 const geminiGroundedJsonSchema = z.object({
@@ -65,6 +113,7 @@ export async function researchBookWithGemini(options: {
   missingFields?: string[];
   queries?: string[];
   signal?: AbortSignal;
+  quotaContext?: { supabase?: SupabaseClient | null; mode: AiOperatingMode };
 }): Promise<GeminiResearchResult> {
   const cfg = getServerAiConfig();
   if (!cfg.enableGeminiSearch) {
@@ -84,6 +133,20 @@ export async function researchBookWithGemini(options: {
       sourceReferences: [],
       searchQueries: [],
       error: "GEMINI_API_KEY is not configured.",
+    };
+  }
+
+  const scope = createHash("sha256").update(cfg.geminiApiKey).digest("hex").slice(0, 24);
+  const retryAt = await readGroundingCooldown(scope, options.quotaContext?.supabase);
+  if (retryAt > Date.now()) {
+    return {
+      status: "skipped",
+      metadata: null,
+      sourceReferences: [],
+      searchQueries: [],
+      httpStatus: 429,
+      errorCategory: "rate_limit",
+      error: "Gemini web search is cooling down after a quota limit. Catalogue lookup and photo OCR remain available.",
     };
   }
 
@@ -120,6 +183,7 @@ export async function researchBookWithGemini(options: {
       primaryModel: cfg.geminiModel,
       signal,
       timeoutMs: 12_000,
+      stopOnRateLimit: true,
       buildBody: () => ({
         contents: [{ parts: [{ text: prompt }] }],
         // Note: Do NOT set responseMimeType: "application/json" alongside google_search grounding tool
@@ -128,6 +192,9 @@ export async function researchBookWithGemini(options: {
     });
 
     if (!res.ok || !res.data) {
+      if (res.httpStatus === 429) {
+        await recordGroundingCooldown(scope, Date.now() + (res.retryAfterMs ?? DEFAULT_GROUNDING_COOLDOWN_MS), options.quotaContext);
+      }
       return {
         status: "api_error",
         metadata: null,
@@ -136,7 +203,9 @@ export async function researchBookWithGemini(options: {
         httpStatus: res.httpStatus,
         errorCategory: res.errorCategory,
         modelUsed: res.model,
-        error: res.error ?? `Gemini API returned HTTP ${res.httpStatus}.`,
+        error: res.httpStatus === 429
+          ? "Google returned a Gemini web search quota limit (429). Catalogue lookup and photo OCR remain available."
+          : res.error ?? `Gemini API returned HTTP ${res.httpStatus}.`,
       };
     }
 

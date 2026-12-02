@@ -302,14 +302,15 @@ export async function researchMissingBookFields(
             missingFields: req.missingFields,
             queries,
             signal: deadlineController.signal,
+            quotaContext: { supabase: req.supabase, mode: policy.mode },
           });
           acceptSameEdition(
             gemRes.metadata,
             gemRes.sourceReferences[0]?.url,
             gemRes.metadata?.description ?? "Gemini Google Search Grounding"
           );
-          if (gemRes.error && gemRes.status === "api_error") warnings.push(gemRes.error);
-          void logProviderUsage({
+          if (gemRes.error && (gemRes.status === "api_error" || gemRes.httpStatus === 429)) warnings.push(gemRes.error);
+          if (gemRes.status !== "skipped") void logProviderUsage({
             provider: "gemini_research",
             mode: policy.mode,
             operation: "field_research",

@@ -58,7 +58,7 @@ export interface GeminiApiErrorPayload {
     code?: number;
     message?: string;
     status?: string;
-    details?: Array<{ reason?: string }>;
+    details?: Array<{ reason?: string; retryDelay?: string }>;
   };
 }
 
@@ -69,6 +69,17 @@ export interface GeminiGenerateResult {
   data?: Record<string, unknown>;
   errorCategory?: ProviderErrorCategory;
   error?: string;
+  retryAfterMs?: number;
+}
+
+function getGeminiRetryDelay(response: Response, body: GeminiApiErrorPayload | null): number | undefined {
+  const retryAfter = response.headers.get("retry-after");
+  const headerDelay = retryAfter && /^\d+(?:\.\d+)?$/.test(retryAfter)
+    ? Number(retryAfter) * 1000
+    : retryAfter ? Date.parse(retryAfter) - Date.now() : 0;
+  const retryInfo = body?.error?.details?.find((detail) => /^\d+(?:\.\d+)?s$/.test(detail.retryDelay ?? ""))?.retryDelay;
+  const delay = Math.max(Number.isFinite(headerDelay) ? headerDelay : 0, retryInfo ? Number(retryInfo.slice(0, -1)) * 1000 : 0);
+  return Number.isFinite(delay) && delay > 0 ? delay : undefined;
 }
 
 function classifyGeminiHttpError(
@@ -239,6 +250,7 @@ export async function callGeminiGenerateContent(options: {
   signal?: AbortSignal;
   timeoutMs?: number;
   stripSchemaOn400?: boolean;
+  stopOnRateLimit?: boolean;
 }): Promise<GeminiGenerateResult> {
   const staticModels = getGeminiCandidateModels(options.primaryModel);
   const attempted = new Set<string>();
@@ -301,6 +313,17 @@ export async function callGeminiGenerateContent(options: {
           lastStatus = res.status;
           lastCategory = classified.category;
           lastError = classified.message;
+
+          if (options.stopOnRateLimit && classified.category === "rate_limit") {
+            return {
+              ok: false,
+              httpStatus: 429,
+              model,
+              errorCategory: "rate_limit",
+              error: classified.message,
+              retryAfterMs: getGeminiRetryDelay(res, errPayload),
+            };
+          }
 
           if (res.status === 429 && !quotaState.first) {
             quotaState.first = { status: 429, error: classified.message, model };

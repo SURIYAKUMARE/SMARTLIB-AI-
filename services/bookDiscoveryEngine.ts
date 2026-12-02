@@ -659,9 +659,10 @@ export async function discoverBookPipeline(options: {
         missingFields: missingAfterL2,
         queries: queryPack.queries,
         signal: sig,
+        quotaContext: { supabase: options.supabase, mode: policy.mode },
       });
 
-      void logProviderUsage({
+      if (gemRes.status !== "skipped") void logProviderUsage({
         provider: "gemini_research",
         mode: policy.mode,
         operation: "grounded_research",
@@ -681,7 +682,7 @@ export async function discoverBookPipeline(options: {
         });
       }
       emit("gemini_research", gemRes.status, gemRes.error, gemRes.sourceReferences[0]?.url);
-      if (gemRes.error && gemRes.status === "api_error") warnings.push(gemRes.error);
+      if (gemRes.error && (gemRes.status === "api_error" || gemRes.httpStatus === 429)) warnings.push(gemRes.error);
       providerStatuses.push({
         provider: "gemini_research",
         label: "Gemini AI Research",
@@ -1266,8 +1267,9 @@ export async function searchOnlineAfterPhotoCapture(options: {
         ],
         queries,
         signal: options.signal,
+        quotaContext: { supabase: options.supabase, mode: policy.mode },
       });
-      void logProviderUsage({
+      if (gemRes.status !== "skipped") void logProviderUsage({
         provider: "gemini_research",
         mode: policy.mode,
         operation: "secondary_image_search",
