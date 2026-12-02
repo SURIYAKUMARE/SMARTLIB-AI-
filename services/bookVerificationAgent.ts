@@ -8,6 +8,7 @@ import type {
   TwoPassVerificationReport,
 } from "@/types";
 import { canUseProviderWithinBudget, getLibraryAiPolicy, getServerAiConfig, logProviderUsage } from "@/lib/ai/config";
+import { callGeminiGenerateContent } from "@/services/geminiClient";
 import { normalizeTextList } from "@/lib/metadata/normalize";
 import {
   hasNonLatinIndicScript,
@@ -196,27 +197,29 @@ async function callGeminiVerifier(
   const cfg = getServerAiConfig();
   if (!cfg.geminiApiKey) return null;
 
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    cfg.geminiModel
-  )}:generateContent?key=${encodeURIComponent(cfg.geminiApiKey)}`;
-
   try {
-    const res = await fetch(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      signal: signal ?? AbortSignal.timeout(14_000),
-      body: JSON.stringify({
+    const res = await callGeminiGenerateContent({
+      apiKey: cfg.geminiApiKey,
+      primaryModel: cfg.geminiModel,
+      signal,
+      timeoutMs: 14_000,
+      stripSchemaOn400: true,
+      buildBody: ({ useSchema }) => ({
         contents: [{ parts: [{ text: prompt }] }],
-        generationConfig: {
-          temperature: 0,
-          responseMimeType: "application/json",
-          responseSchema: PASS2_GEMINI_SCHEMA,
-        },
+        generationConfig: useSchema
+          ? {
+              temperature: 0,
+              responseMimeType: "application/json",
+              responseSchema: PASS2_GEMINI_SCHEMA,
+            }
+          : {
+              temperature: 0,
+              responseMimeType: "application/json",
+            },
       }),
-      cache: "no-store",
     });
-    if (!res.ok) return null;
-    const body = (await res.json()) as {
+    if (!res.ok || !res.data) return null;
+    const body = res.data as {
       candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
     };
     const raw = body.candidates?.[0]?.content?.parts?.[0]?.text ?? "";
@@ -597,6 +600,33 @@ export async function verifyBookMetadataTwoPass(
             "Pass 2 Verifier flagged a possible edition vs publication year inconsistency.",
           evidence: aiVerdict.evidenceReason ?? undefined,
         });
+      }
+
+      // If Pass 2 auto-corrected swapped title/authors cleanly, resolve pre-swap swap errors to info
+      const correctedFieldSet = new Set(autoCorrectedFields.map((c) => c.field));
+      if (correctedFieldSet.size > 0) {
+        const postCorrectionErrors = inspectMetadataAnomalies({
+          title: working.title,
+          subtitle: working.subtitle,
+          authors: working.authors,
+          publisherName: working.publisher_name,
+          publisherYear: working.publisher_year,
+          reprintYear: working.reprint_year,
+          isbn13: working.isbn_13,
+        }).filter((i) => i.severity === "error");
+
+        if (postCorrectionErrors.length === 0) {
+          for (let i = 0; i < issues.length; i++) {
+            const iss = issues[i];
+            if (iss.severity === "error" && correctedFieldSet.has(iss.field)) {
+              issues[i] = {
+                ...iss,
+                severity: "info",
+                message: `${iss.message} (Resolved by Pass 2 auto-correction)`,
+              };
+            }
+          }
+        }
       }
     }
   }

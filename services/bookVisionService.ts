@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { AiOperatingMode, NormalizedBookMetadata, OcrPageType } from "@/types";
 import { getServerAiConfig } from "@/lib/ai/config";
+import { callGeminiGenerateContent } from "@/services/geminiClient";
 import { extractYear, normalizeTextList } from "@/lib/metadata/normalize";
 import { normalizeIsbn } from "@/services/isbnValidator";
 import { sanitizeUntrustedText } from "@/services/metadataVerifier";
@@ -493,10 +494,6 @@ export async function analyzeBookPhotosWithGemini(
     return { ok: false, status: 501, error: "GEMINI_API_KEY is not configured." };
   }
 
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    cfg.geminiModel
-  )}:generateContent?key=${encodeURIComponent(cfg.geminiApiKey)}`;
-
   const imageParts: Array<Record<string, unknown>> = images.map((img) => ({
     inline_data: {
       mime_type: "image/jpeg",
@@ -506,70 +503,61 @@ export async function analyzeBookPhotosWithGemini(
 
   let lastStatus = 502;
   let lastError = "Gemini Vision request failed.";
+  let activeModel = cfg.geminiModel;
 
   for (let attempt = 0; attempt < 2; attempt++) {
     const prompt = buildVisionPrompt(images, ocrTextHint, attempt > 0);
     const parts: Array<Record<string, unknown>> = [{ text: prompt }, ...imageParts];
 
-    try {
-      const res = await fetch(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        signal: AbortSignal.timeout(22_000),
-        body: JSON.stringify({
-          contents: [{ parts }],
-          generationConfig: {
-            temperature: 0,
-            responseMimeType: "application/json",
-            responseSchema: GEMINI_VISION_RESPONSE_SCHEMA,
-          },
-        }),
-        cache: "no-store",
-      });
+    const res = await callGeminiGenerateContent({
+      apiKey: cfg.geminiApiKey,
+      primaryModel: activeModel,
+      timeoutMs: 22_000,
+      stripSchemaOn400: true,
+      buildBody: ({ useSchema }) => ({
+        contents: [{ parts }],
+        generationConfig: useSchema
+          ? {
+              temperature: 0,
+              responseMimeType: "application/json",
+              responseSchema: GEMINI_VISION_RESPONSE_SCHEMA,
+            }
+          : {
+              temperature: 0,
+              responseMimeType: "application/json",
+            },
+      }),
+    });
 
-      if (!res.ok) {
-        lastStatus = res.status;
-        lastError =
-          res.status === 429
-            ? "Gemini Vision quota exceeded. Free Tesseract OCR remains intact."
-            : `Gemini Vision returned HTTP ${res.status}.`;
-        if ((res.status === 429 || res.status >= 500) && attempt === 0) {
-          await new Promise((r) => setTimeout(r, 450));
-          continue;
-        }
-        return { ok: false, status: lastStatus, error: lastError };
-      }
+    if (!res.ok || !res.data) {
+      lastStatus = res.httpStatus;
+      lastError = res.error ?? `Gemini Vision returned HTTP ${res.httpStatus}.`;
+      return { ok: false, status: lastStatus, error: lastError };
+    }
 
-      const body = (await res.json()) as {
-        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-      };
-      const jsonText = body.candidates?.[0]?.content?.parts?.[0]?.text ?? "";
-      const jsonObj = parseJsonSafe(jsonText);
-      const parsed = jsonObj ? visionResponseSchema.safeParse(jsonObj) : null;
+    activeModel = res.model;
+    const body = res.data as {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+    };
+    const jsonText = body.candidates?.[0]?.content?.parts?.[0]?.text ?? "";
+    const jsonObj = parseJsonSafe(jsonText);
+    const parsed = jsonObj ? visionResponseSchema.safeParse(jsonObj) : null;
 
-      if (!parsed?.success) {
-        lastStatus = 502;
-        lastError = "Gemini Vision returned malformed or invalid structured JSON.";
-        if (attempt === 0) {
-          await new Promise((r) => setTimeout(r, 250));
-          continue;
-        }
-        return { ok: false, status: 502, error: lastError };
-      }
-
-      return {
-        ok: true,
-        status: 200,
-        extracted: normalizeVisionPayload(parsed.data, images, "gemini_vision"),
-      };
-    } catch (err) {
+    if (!parsed?.success) {
       lastStatus = 502;
-      lastError = err instanceof Error ? err.message : "Gemini Vision request failed.";
+      lastError = "Gemini Vision returned malformed or invalid structured JSON.";
       if (attempt === 0) {
-        await new Promise((r) => setTimeout(r, 350));
+        await new Promise((r) => setTimeout(r, 250));
         continue;
       }
+      return { ok: false, status: 502, error: lastError };
     }
+
+    return {
+      ok: true,
+      status: 200,
+      extracted: normalizeVisionPayload(parsed.data, images, "gemini_vision"),
+    };
   }
 
   return { ok: false, status: lastStatus, error: lastError };

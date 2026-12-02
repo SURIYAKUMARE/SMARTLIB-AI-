@@ -1,6 +1,7 @@
 import { z } from "zod";
-import type { NormalizedBookMetadata, SourceReference } from "@/types";
+import type { NormalizedBookMetadata, ProviderErrorCategory, SourceReference } from "@/types";
 import { getServerAiConfig } from "@/lib/ai/config";
+import { callGeminiGenerateContent } from "@/services/geminiClient";
 import { extractYear, normalizeTextList } from "@/lib/metadata/normalize";
 import { normalizeIsbn } from "@/services/isbnValidator";
 import { hasSupportingEvidence, sanitizeUntrustedText, verifyBarcodeCandidate } from "@/services/metadataVerifier";
@@ -11,6 +12,9 @@ export interface GeminiResearchResult {
   metadata: NormalizedBookMetadata | null;
   sourceReferences: SourceReference[];
   searchQueries: string[];
+  httpStatus?: number;
+  errorCategory?: ProviderErrorCategory;
+  modelUsed?: string;
   error?: string;
 }
 
@@ -83,10 +87,6 @@ export async function researchBookWithGemini(options: {
     };
   }
 
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    cfg.geminiModel
-  )}:generateContent?key=${encodeURIComponent(cfg.geminiApiKey)}`;
-
   const prompt = [
     "You are performing evidence-based bibliographic catalog research using Google Search grounding.",
     options.isbn13 ? `Target ISBN-13: ${options.isbn13}` : "",
@@ -113,39 +113,32 @@ export async function researchBookWithGemini(options: {
     .join("\n");
 
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 16_000);
-    if (options.signal) {
-      options.signal.addEventListener("abort", () => controller.abort(), { once: true });
-    }
-
-    const res = await fetch(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      signal: controller.signal,
-      body: JSON.stringify({
+    const res = await callGeminiGenerateContent({
+      apiKey: cfg.geminiApiKey,
+      primaryModel: cfg.geminiModel,
+      signal: options.signal,
+      timeoutMs: 16_000,
+      buildBody: () => ({
         contents: [{ parts: [{ text: prompt }] }],
         // Note: Do NOT set responseMimeType: "application/json" alongside google_search grounding tool
         tools: [{ google_search: {} }],
       }),
-      cache: "no-store",
     });
-    clearTimeout(timer);
 
-    if (!res.ok) {
+    if (!res.ok || !res.data) {
       return {
         status: "api_error",
         metadata: null,
         sourceReferences: [],
         searchQueries: [],
-        error:
-          res.status === 429
-            ? "Gemini API quota exceeded (HTTP 429)."
-            : `Gemini API returned HTTP ${res.status}.`,
+        httpStatus: res.httpStatus,
+        errorCategory: res.errorCategory,
+        modelUsed: res.model,
+        error: res.error ?? `Gemini API returned HTTP ${res.httpStatus}.`,
       };
     }
 
-    const payload = (await res.json()) as {
+    const payload = res.data as {
       candidates?: Array<{
         content?: { parts?: Array<{ text?: string }> };
         groundingMetadata?: {

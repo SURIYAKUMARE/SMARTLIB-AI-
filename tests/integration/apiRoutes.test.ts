@@ -344,7 +344,9 @@ describe("API route integration & authorization", () => {
     process.env.GEMINI_API_KEY = "secret-gemini-never-leak";
     process.env.OPENAI_API_KEY = "secret-openai-never-leak";
 
-    const provRes = await providersStatusGet();
+    const provRes = await providersStatusGet(
+      new Request("http://localhost/api/providers/status")
+    );
     expect(provRes.status).toBe(200);
     const provText = await provRes.text();
     expect(provText).not.toContain("secret-gemini-never-leak");

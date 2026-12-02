@@ -5,6 +5,11 @@ import {
   analyzeBookPhotosWithGemini,
   analyzeBookPhotosWithOpenAI,
 } from "@/services/bookVisionService";
+import {
+  callGeminiGenerateContent,
+  getGeminiCandidateModels,
+  normalizeGeminiModelName,
+} from "@/services/geminiClient";
 import { verifyBookMetadataTwoPass } from "@/services/bookVerificationAgent";
 import { aggregateDiscoveryMetadata } from "@/services/metadataMergeService";
 import { evaluateEditionMatch } from "@/services/metadataVerifier";
@@ -688,5 +693,108 @@ describe("SmartLib AI Book Identification & Verification Pipeline (v2.0)", () =>
     expect(inspectMetadataAnomalies({ title: "Robert Martin", authors: ["Robert Martin"] })[0].code).toBe(
       "title_equals_author"
     );
+  });
+
+  it("10. normalizes deprecated Gemini models, falls back across working Gemini models on 429/404, strips schema on 400, and fails fast on 403", async () => {
+    expect(normalizeGeminiModelName("gemini-1.5-flash")).toBe("gemini-2.5-flash");
+    expect(normalizeGeminiModelName("models/gemini-2.0-flash")).toBe("gemini-2.0-flash");
+    expect(getGeminiCandidateModels("gemini-1.5-flash")).toEqual([
+      "gemini-2.5-flash",
+      "gemini-2.5-flash-lite",
+      "gemini-2.0-flash",
+      "gemini-2.5-pro",
+    ]);
+
+    // Case A: 429 quota on gemini-2.5-flash automatically falls back to gemini-2.5-flash-lite and succeeds
+    const fetchFallback = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementationOnce(async () =>
+        new Response(
+          JSON.stringify({
+            error: { code: 429, status: "RESOURCE_EXHAUSTED", message: "Quota exceeded for gemini-2.5-flash" },
+          }),
+          { status: 429 }
+        )
+      )
+      .mockImplementationOnce(async () =>
+        new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: '{"ok":true}' }] } }],
+          }),
+          { status: 200 }
+        )
+      );
+
+    const okFallback = await callGeminiGenerateContent({
+      apiKey: "test-key",
+      primaryModel: "gemini-2.5-flash",
+      buildBody: () => ({ contents: [{ parts: [{ text: "Test" }] }] }),
+    });
+    expect(okFallback.ok).toBe(true);
+    expect(okFallback.model).toBe("gemini-2.5-flash-lite");
+    expect(fetchFallback).toHaveBeenCalledTimes(2);
+
+    vi.restoreAllMocks();
+
+    // Case B: HTTP 400 schema rejection retries without schema on the same model and succeeds
+    const fetchSchemaFallback = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementationOnce(async () =>
+        new Response(
+          JSON.stringify({
+            error: { code: 400, status: "INVALID_ARGUMENT", message: "Invalid responseSchema field" },
+          }),
+          { status: 400 }
+        )
+      )
+      .mockImplementationOnce(async () =>
+        new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: '{"title":"OK"}' }] } }],
+          }),
+          { status: 200 }
+        )
+      );
+
+    const okSchema = await callGeminiGenerateContent({
+      apiKey: "test-key",
+      primaryModel: "gemini-2.5-flash",
+      stripSchemaOn400: true,
+      buildBody: ({ useSchema }) => ({
+        contents: [{ parts: [{ text: "Test" }] }],
+        generationConfig: useSchema ? { responseSchema: { type: "OBJECT" } } : {},
+      }),
+    });
+    expect(okSchema.ok).toBe(true);
+    expect(okSchema.model).toBe("gemini-2.5-flash");
+    expect(fetchSchemaFallback).toHaveBeenCalledTimes(2);
+
+    vi.restoreAllMocks();
+
+    // Case C: HTTP 403 permission denied fails fast (1 call) with clear diagnostic
+    const fetchAuthErr = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: {
+            code: 403,
+            status: "PERMISSION_DENIED",
+            message: "Permission denied on the service.",
+            details: [{ reason: "ACCESS_DENIED" }],
+          },
+        }),
+        { status: 403 }
+      )
+    );
+
+    const authFail = await callGeminiGenerateContent({
+      apiKey: "bad-key",
+      primaryModel: "gemini-2.5-flash",
+      buildBody: () => ({ contents: [{ parts: [{ text: "Test" }] }] }),
+    });
+    expect(authFail.ok).toBe(false);
+    expect(authFail.httpStatus).toBe(403);
+    expect(authFail.errorCategory).toBe("auth_error");
+    expect(authFail.error).toContain("Generative Language API");
+    expect(fetchAuthErr).toHaveBeenCalledTimes(1);
   });
 });

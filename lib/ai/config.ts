@@ -43,6 +43,22 @@ export function cleanEnvKey(raw?: string): string {
   return s;
 }
 
+function normalizeGeminiModel(raw?: string): string {
+  const cleaned = cleanEnvKey(raw).replace(/^models\//i, "").trim();
+  if (!cleaned) return "gemini-2.5-flash";
+  const retiredMap: Record<string, string> = {
+    "gemini-pro": "gemini-2.5-flash",
+    "gemini-pro-vision": "gemini-2.5-flash",
+    "gemini-1.0-pro": "gemini-2.5-flash",
+    "gemini-1.5-flash": "gemini-2.5-flash",
+    "gemini-1.5-flash-latest": "gemini-2.5-flash",
+    "gemini-1.5-flash-8b": "gemini-2.5-flash-lite",
+    "gemini-1.5-pro": "gemini-2.5-pro",
+    "gemini-1.5-pro-latest": "gemini-2.5-pro",
+  };
+  return retiredMap[cleaned.toLowerCase()] ?? cleaned;
+}
+
 /**
  * Strictly server-side environment reader for external search & AI provider keys.
  * NEVER import this module from a `"use client"` file.
@@ -53,7 +69,7 @@ export function getServerAiConfig(): ServerAiConfig {
   return {
     googleBooksApiKey: cleanEnvKey(process.env.GOOGLE_BOOKS_API_KEY),
     geminiApiKey: cleanEnvKey(process.env.GEMINI_API_KEY),
-    geminiModel: cleanEnvKey(process.env.GEMINI_MODEL) || "gemini-2.5-flash",
+    geminiModel: normalizeGeminiModel(process.env.GEMINI_MODEL),
     openaiApiKey: cleanEnvKey(process.env.OPENAI_API_KEY),
     openaiModel: cleanEnvKey(process.env.OPENAI_MODEL) || "gpt-4o-mini",
     googleSearchApiKey: cleanEnvKey(process.env.GOOGLE_SEARCH_API_KEY),

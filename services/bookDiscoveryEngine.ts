@@ -685,7 +685,18 @@ export async function discoverBookPipeline(options: {
       providerStatuses.push({
         provider: "gemini_research",
         label: "Gemini AI Research",
-        status: toProviderStatusValue(gemRes.status),
+        status:
+          gemRes.errorCategory === "rate_limit" || gemRes.errorCategory === "permission_or_quota"
+            ? "quota_exceeded"
+            : gemRes.errorCategory === "auth_error"
+              ? "auth_error"
+              : gemRes.errorCategory === "invalid_request"
+                ? "invalid_request"
+                : gemRes.errorCategory === "server_error"
+                  ? "server_error"
+                  : toProviderStatusValue(gemRes.status),
+        httpStatus: gemRes.httpStatus,
+        errorCategory: gemRes.errorCategory,
         message: gemRes.error,
       });
     }
@@ -1275,7 +1286,18 @@ export async function searchOnlineAfterPhotoCapture(options: {
       providerStatuses.push({
         provider: "gemini_research",
         label: "Gemini AI Research",
-        status: toProviderStatusValue(gemRes.status),
+        status:
+          gemRes.errorCategory === "rate_limit" || gemRes.errorCategory === "permission_or_quota"
+            ? "quota_exceeded"
+            : gemRes.errorCategory === "auth_error"
+              ? "auth_error"
+              : gemRes.errorCategory === "invalid_request"
+                ? "invalid_request"
+                : gemRes.errorCategory === "server_error"
+                  ? "server_error"
+                  : toProviderStatusValue(gemRes.status),
+        httpStatus: gemRes.httpStatus,
+        errorCategory: gemRes.errorCategory,
         message: gemRes.error,
       });
     }
