@@ -40,8 +40,13 @@ export function useSettings() {
   const refresh = React.useCallback(async () => {
     setLoading(true);
     setError(null);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3500);
     try {
-      const res = await fetch("/api/settings", { cache: "no-store" });
+      const res = await fetch("/api/settings", {
+        cache: "no-store",
+        signal: controller.signal,
+      });
       if (!res.ok) {
         const body = (await res.json().catch(() => ({}))) as { error?: string };
         setError(body.error ?? `HTTP ${res.status}`);
@@ -50,8 +55,13 @@ export function useSettings() {
       const data = (await res.json()) as LibrarySettings;
       setSettings(data);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load settings");
+      if (err instanceof DOMException && err.name === "AbortError") {
+        setError("Settings request timed out; using defaults.");
+      } else {
+        setError(err instanceof Error ? err.message : "Failed to load settings");
+      }
     } finally {
+      clearTimeout(timer);
       setLoading(false);
     }
   }, []);

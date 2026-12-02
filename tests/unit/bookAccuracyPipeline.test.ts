@@ -697,12 +697,12 @@ describe("SmartLib AI Book Identification & Verification Pipeline (v2.0)", () =>
 
   it("10. normalizes deprecated Gemini models, falls back across working Gemini models on 429/404, strips schema on 400, and fails fast on 403", async () => {
     expect(normalizeGeminiModelName("gemini-1.5-flash")).toBe("gemini-2.5-flash");
-    expect(normalizeGeminiModelName("models/gemini-2.0-flash")).toBe("gemini-2.0-flash");
+    expect(normalizeGeminiModelName("models/gemini-3.8-flash")).toBe("gemini-3.8-flash");
     expect(getGeminiCandidateModels("gemini-1.5-flash")).toEqual([
       "gemini-2.5-flash",
       "gemini-3.8-flash",
-      "gemini-2.5-flash-lite",
-      "gemini-2.0-flash",
+      "gemini-flash-latest",
+      "gemini-3.1-flash-lite",
     ]);
 
     // Case A: 429 quota on gemini-2.5-flash automatically falls back to gemini-3.8-flash and succeeds

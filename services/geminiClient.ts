@@ -4,8 +4,8 @@ import { cleanEnvKey } from "@/lib/ai/config";
 export const GEMINI_WORKING_FALLBACK_MODELS = [
   "gemini-2.5-flash",
   "gemini-3.8-flash",
-  "gemini-2.5-flash-lite",
-  "gemini-2.0-flash",
+  "gemini-flash-latest",
+  "gemini-3.1-flash-lite",
 ] as const;
 
 const DEPRECATED_GEMINI_MODEL_MAP: Record<string, string> = {
@@ -17,11 +17,12 @@ const DEPRECATED_GEMINI_MODEL_MAP: Record<string, string> = {
   "gemini-1.5-flash-latest": "gemini-2.5-flash",
   "gemini-1.5-flash-001": "gemini-2.5-flash",
   "gemini-1.5-flash-002": "gemini-2.5-flash",
-  "gemini-1.5-flash-8b": "gemini-2.5-flash-lite",
+  "gemini-1.5-flash-8b": "gemini-3.1-flash-lite",
   "gemini-1.5-pro": "gemini-3.8-flash",
   "gemini-1.5-pro-latest": "gemini-3.8-flash",
   "gemini-1.5-pro-001": "gemini-3.8-flash",
   "gemini-1.5-pro-002": "gemini-3.8-flash",
+  "gemini-2.0-flash": "gemini-2.5-flash",
   "gemini-2.5-pro": "gemini-3.8-flash",
 };
 
@@ -200,7 +201,7 @@ export async function listAvailableGeminiModels(
       .filter(
         (name) =>
           name.startsWith("gemini") &&
-          !/embedding|imagen|veo|tts|audio|live|aqa|robotics|computer-use/i.test(name)
+          !/embedding|imagen|veo|tts|audio|live|aqa|robotics|computer-use|-image(?:-|$)/i.test(name)
       );
 
     // Prefer flash / latest stable models first

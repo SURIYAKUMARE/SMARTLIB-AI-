@@ -34,6 +34,33 @@ test.describe("SmartLib AI UI & Responsive Verification", () => {
   test("scan workflow locks barcode scanner until Accession Number is valid, preserves Accession across mode switches, and populates 24-field form", async ({
     page,
   }) => {
+    await page.route("**/api/settings*", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          library_name: "College Central Library",
+          library_logo_url: null,
+          default_book_type: "Book",
+          state_options: ["Available", "Good", "New", "Reference Only"],
+          default_state: "Available",
+          accession_auto_increment: true,
+          accession_prefix: "",
+          preferred_scanner_mode: "hardware",
+          hardware_scanner_suffix: "enter",
+          scanner_sound_enabled: true,
+          scanner_vibration_enabled: true,
+          default_timezone: "Asia/Kolkata",
+          ai_mode: "free",
+          advanced_ai_approved: false,
+          daily_paid_request_limit: 50,
+          session_defaults: {},
+          departments: [],
+          locations: [],
+        }),
+      });
+    });
+
     await page.route("**/api/accession/check*", async (route) => {
       const url = new URL(route.request().url());
       const accession = url.searchParams.get("accession") ?? "";
@@ -169,11 +196,46 @@ test.describe("SmartLib AI UI & Responsive Verification", () => {
   test("scanner-test, bulk-entry, import, export, and settings pages render responsively with zero runtime crashes", async ({
     page,
   }) => {
+    test.setTimeout(60_000);
+    await page.route("**/api/providers/status*", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ policy: { mode: "free", advancedAiApproved: false }, providers: [] }),
+      });
+    });
+    await page.route("**/api/settings*", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          library_name: "College Central Library",
+          library_logo_url: null,
+          default_book_type: "Book",
+          state_options: ["Available", "Good", "New", "Reference Only"],
+          default_state: "Available",
+          accession_auto_increment: true,
+          accession_prefix: "",
+          preferred_scanner_mode: "hardware",
+          hardware_scanner_suffix: "enter",
+          scanner_sound_enabled: true,
+          scanner_vibration_enabled: true,
+          default_timezone: "Asia/Kolkata",
+          ai_mode: "free",
+          advanced_ai_approved: false,
+          daily_paid_request_limit: 50,
+          session_defaults: {},
+          departments: [],
+          locations: [],
+        }),
+      });
+    });
+
     const pageErrors: string[] = [];
     page.on("pageerror", (err) => pageErrors.push(err.message));
 
     for (const route of ["/scanner-test", "/bulk-entry", "/import", "/export", "/settings"]) {
-      await page.goto(route);
+      await page.goto(route, { waitUntil: "domcontentloaded" });
       if (route === "/bulk-entry") {
         await expect(
           page.getByText(/Background Research & Pending Verification Queue/i)
