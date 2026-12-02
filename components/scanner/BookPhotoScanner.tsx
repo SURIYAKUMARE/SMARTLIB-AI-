@@ -773,8 +773,6 @@ export function BookPhotoScanner({
             seriesName?: string | null;
             pageCount?: string | null;
             callNumber?: string | null;
-            subjectName?: string | null;
-            keywords?: string[];
             language?: string | null;
             detectedMrp?: string | null;
             invoicePrice?: string | null;
@@ -867,10 +865,6 @@ export function BookPhotoScanner({
             callNumber: ext.callNumber
               ? { value: ext.callNumber, confidence: "medium", sourcePage: srcPage }
               : finalExtraction.callNumber,
-            subjectName: ext.subjectName
-              ? { value: ext.subjectName, confidence: "medium", sourcePage: srcPage }
-              : finalExtraction.subjectName,
-            keywords: ext.keywords?.length ? ext.keywords : finalExtraction.keywords,
             language: ext.language ?? finalExtraction.language,
             detectedMrp: ext.detectedMrp ?? finalExtraction.detectedMrp,
             invoicePrice: ext.invoicePrice

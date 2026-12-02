@@ -227,7 +227,7 @@ describe("Scanner & BookDetailsForm Components", () => {
       const url = String(input);
       if (url.includes("/api/books/analyze-images")) {
         return new Response(
-          JSON.stringify({ configured: false, extracted: null, warnings: ["Free OCR used"] }),
+          JSON.stringify({ configured: true, extracted: { subjectName: "Other books", keywords: ["Other books"] } }),
           { status: 200 }
         );
       }
@@ -324,6 +324,8 @@ describe("Scanner & BookDetailsForm Components", () => {
     await waitFor(() => expect(onApply).toHaveBeenCalledWith(expect.objectContaining({
       title: expect.objectContaining({ value: "Effective Java" }),
       authors: ["Joshua Bloch"],
+      subjectName: undefined,
+      keywords: [],
     })));
     expect(onSelectCand).not.toHaveBeenCalled();
     finishSearch();
