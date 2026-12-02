@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { generateExportWorkbook } from "@/services/excelExportService";
 import { parseImportFile } from "@/services/excelImportService";
 import { EXACT_EXCEL_HEADERS } from "@/lib/excel/constants";
+import { bookEntryFormSchema } from "@/lib/validation/bookSchema";
 import type { ExcelBookEntry } from "@/types";
 
 describe("Excel Export & Import against original book template.xlsx", () => {
@@ -113,7 +114,9 @@ describe("Excel Export & Import against original book template.xlsx", () => {
     expect(sheet1.getRow(4).getCell(1).value).toBe("LIB-2026-002");
     expect(sheet1.getRow(4).getCell(5).value).toBe("Co Author Two");
     expect(sheet1.getRow(4).getCell(6).value).toBe("Co Author Three");
-    expect(sheet1.getRow(4).getCell(9).value).toBeNull();
+    expect(sheet1.getRow(4).getCell(9).value).toBe("NIL");
+    expect(sheet1.getRow(4).getCell(23).value).toBe("NIL");
+    expect(sheet1.getRow(3).getCell(5).value).toBe("NIL");
     expect(sheet1.getRow(4).getCell(21).value).toBe("Ref");
 
     // Re-import the exported workbook via excelImportService
@@ -123,6 +126,11 @@ describe("Excel Export & Import against original book template.xlsx", () => {
     expect(imported.rows[0].entry.accessionNumber).toBe("000125");
     expect(imported.rows[0].entry.isbn13).toBe("9780134685991");
     expect(imported.rows[1].entry.accessionNumber).toBe("LIB-2026-002");
+    expect(imported.rows[1].entry.price).toBe("");
+    expect(imported.rows[1].entry.billDate).toBe("");
+    const nilFields = { ...sampleRecords[1], author1: "NIL", page: "NIL", price: "NIL", billDate: "NIL", bookType: "NIL" };
+    expect(bookEntryFormSchema.parse(nilFields)).toMatchObject({ author1: "", page: "", price: "", billDate: "", bookType: "" });
+    expect(bookEntryFormSchema.safeParse({ ...nilFields, title: "NIL" }).success).toBe(false);
   });
 
   it("excludes empty placeholder rows (1 and 2) when parsing original book template.xlsx", async () => {

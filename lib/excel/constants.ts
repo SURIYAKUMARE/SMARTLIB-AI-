@@ -2,6 +2,13 @@ import type { ExcelBookEntry } from "@/types";
 
 export const EXCEL_TEMPLATE_SHEET_NAMES = ["Sheet1", "Sheet2", "Sheet3"] as const;
 
+export const MISSING_BOOK_VALUE = "NIL";
+
+export function normalizeBookFieldValue(value: string): string {
+  const trimmed = value.trim();
+  return trimmed.toUpperCase() === MISSING_BOOK_VALUE ? "" : trimmed;
+}
+
 /**
  * Exact 24 headers from Row 2 (A2:X2) of `book template.xlsx`.
  * Do NOT change spelling, spacing (including leading space in `Date of Entry ( YYYY-MM-DD)`), or order.

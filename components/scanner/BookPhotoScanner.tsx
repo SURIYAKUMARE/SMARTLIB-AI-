@@ -961,20 +961,8 @@ export function BookPhotoScanner({
         return;
       }
 
-      const cands = await runSecondaryOnlineSearch(finalExtraction, ctrl.signal);
-      if (ctrl.signal.aborted) return;
-
-      // Use catalogue data when the edition agrees with the photos.
-      const bestMatch = cands.find((c) =>
-        c.mismatchReasons.length === 0 &&
-        (c.verdict === "exact_edition_match" || c.matchReasons.some((reason) => reason.startsWith("Exact ISBN match")))
-      );
-      const handlers = resultHandlers.current;
-      if (bestMatch && handlers.onSelectOnlineCandidate) {
-        setRuntimeSteps((s) => ({ ...s, autoFill: "active" }));
-        handlers.onSelectOnlineCandidate(bestMatch, finalExtraction);
-        setRuntimeSteps((s) => ({ ...s, autoFill: "done", ready: "done" }));
-      } else if (
+      // Apply readable photo fields even while the optional catalogue search is pending.
+      const hasPhotoFields = Boolean(
         finalExtraction.title?.value ||
         finalExtraction.authors.length > 0 ||
         finalExtraction.isbn13?.value ||
@@ -990,11 +978,23 @@ export function BookPhotoScanner({
         finalExtraction.billNumber?.value ||
         finalExtraction.billDate?.value ||
         finalExtraction.callNumber?.value
-      ) {
-        setRuntimeSteps((s) => ({ ...s, autoFill: "active" }));
-        handlers.onApplyExtraction(finalExtraction);
+      );
+      if (hasPhotoFields) {
+        resultHandlers.current.onApplyExtraction(finalExtraction);
         setRuntimeSteps((s) => ({ ...s, autoFill: "done", ready: "done" }));
-      } else {
+      }
+
+      const cands = await runSecondaryOnlineSearch(finalExtraction, ctrl.signal);
+      if (ctrl.signal.aborted) return;
+      const bestMatch = cands.find((c) =>
+        c.mismatchReasons.length === 0 &&
+        (c.verdict === "exact_edition_match" || c.matchReasons.some((reason) => reason.startsWith("Exact ISBN match")))
+      );
+      const { onSelectOnlineCandidate } = resultHandlers.current;
+      if (bestMatch && onSelectOnlineCandidate) {
+        onSelectOnlineCandidate(bestMatch, finalExtraction);
+        setRuntimeSteps((s) => ({ ...s, autoFill: "done", ready: "done" }));
+      } else if (!hasPhotoFields) {
         setError("No book details could be read. Upload a clear title page and copyright page, or enter the details manually.");
         setRuntimeSteps((s) => ({ ...s, autoFill: "skipped", ready: "error" }));
       }
@@ -1018,12 +1018,14 @@ export function BookPhotoScanner({
   }, [ocrLanguage, onBarcodeDetectedOnBackCover, photos, scannedIsbn13]);
 
   // Refresh the extraction when any page is added or adjusted.
-  const frontCoverId = photos.find((p) => p.pageType === "front_cover")?.id ?? "";
-  const backCoverId = photos.find((p) => p.pageType === "back_cover")?.id ?? "";
+  const hasTitlePage = photos.some((p) => p.pageType === "title_page");
+  const hasFrontAndSupportingPage = photos.some((p) => p.pageType === "front_cover") &&
+    photos.some((p) => p.pageType === "back_cover" || p.pageType === "copyright_page");
+  const canAutoAnalyze = autoAnalyzeOnCovers && (hasTitlePage || hasFrontAndSupportingPage);
   React.useEffect(() => {
     const sig = JSON.stringify([ocrLanguage, ...photos.map(({ id, rotation, crop }) => [id, rotation, crop])]);
     if (lastAutoSignatureRef.current === sig) return;
-    if (!autoAnalyzeOnCovers || !frontCoverId || !backCoverId) {
+    if (!canAutoAnalyze) {
       if (lastAutoSignatureRef.current) {
         analysisAbortRef.current?.abort();
         lastAutoSignatureRef.current = null;
@@ -1035,7 +1037,7 @@ export function BookPhotoScanner({
     }
     lastAutoSignatureRef.current = sig;
     void runFullPhotoAnalysisAndSearch();
-  }, [autoAnalyzeOnCovers, frontCoverId, backCoverId, ocrLanguage, photos, runFullPhotoAnalysisAndSearch]);
+  }, [canAutoAnalyze, ocrLanguage, photos, runFullPhotoAnalysisAndSearch]);
 
   const lastReanalyzeTriggerRef = React.useRef<number | undefined>(reanalyzeTrigger);
   React.useEffect(() => {

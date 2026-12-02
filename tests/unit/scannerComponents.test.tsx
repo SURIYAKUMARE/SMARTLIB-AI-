@@ -221,6 +221,8 @@ describe("Scanner & BookDetailsForm Components", () => {
   });
 
   it("BookPhotoScanner renders Front/Back Cover capture actions and auto-triggers AI analysis + search when both covers exist", async () => {
+    let finishSearch!: () => void;
+    const pendingSearch = new Promise<void>((resolve) => { finishSearch = resolve; });
     const mockFetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
       if (url.includes("/api/books/analyze-images")) {
@@ -230,6 +232,7 @@ describe("Scanner & BookDetailsForm Components", () => {
         );
       }
       if (url.includes("/api/books/search")) {
+        await pendingSearch;
         return new Response(
           JSON.stringify({
             queriesExecuted: ["9780134685991", "Effective Java"],
@@ -275,6 +278,7 @@ describe("Scanner & BookDetailsForm Components", () => {
     });
 
     const onSelectCand = vi.fn();
+    const onApply = vi.fn();
     const fakeBlob = new Blob(["fake"], { type: "image/jpeg" });
     const fakeFile = new File([fakeBlob], "cover.jpg", { type: "image/jpeg" });
     const makeSlot = (pageType: PhotoSlotItem["pageType"]): PhotoSlotItem => ({
@@ -296,7 +300,7 @@ describe("Scanner & BookDetailsForm Components", () => {
       <BookPhotoScanner
         photos={[]}
         onPhotosChange={vi.fn()}
-        onApplyExtraction={vi.fn()}
+        onApplyExtraction={onApply}
         onSearchWithExtracted={vi.fn()}
         onSelectOnlineCandidate={onSelectCand}
       />
@@ -311,12 +315,18 @@ describe("Scanner & BookDetailsForm Components", () => {
       <BookPhotoScanner
         photos={[makeSlot("front_cover"), makeSlot("back_cover")]}
         onPhotosChange={vi.fn()}
-        onApplyExtraction={vi.fn()}
+        onApplyExtraction={onApply}
         onSearchWithExtracted={vi.fn()}
         onSelectOnlineCandidate={onSelectCand}
       />
     );
 
+    await waitFor(() => expect(onApply).toHaveBeenCalledWith(expect.objectContaining({
+      title: expect.objectContaining({ value: "Effective Java" }),
+      authors: ["Joshua Bloch"],
+    })));
+    expect(onSelectCand).not.toHaveBeenCalled();
+    finishSearch();
     await waitFor(() => {
       expect(onSelectCand).toHaveBeenCalledTimes(1);
     });
@@ -340,6 +350,16 @@ describe("Scanner & BookDetailsForm Components", () => {
     const visionRequests = mockFetch.mock.calls.filter(([url]) => String(url).includes("/api/books/analyze-images"));
     expect(JSON.parse(String(visionRequests.at(-1)?.[1]?.body)).images.map((image: PhotoSlotItem) => image.pageType))
       .toEqual(["front_cover", "back_cover", "title_page", "copyright_page"]);
+
+    rerender(
+      <BookPhotoScanner
+        photos={[makeSlot("title_page")]}
+        onApplyExtraction={onApply}
+        onSearchWithExtracted={vi.fn()}
+        onSelectOnlineCandidate={onSelectCand}
+      />
+    );
+    await waitFor(() => expect(onSelectCand).toHaveBeenCalledTimes(3));
 
     mockFetch.mockRestore();
   });

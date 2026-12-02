@@ -5,6 +5,7 @@ import type {
   TwoPassVerificationIssue,
 } from "@/types";
 import { normalizeTextList } from "@/lib/metadata/normalize";
+import { normalizeBookFieldValue } from "@/lib/excel/constants";
 
 export const METADATA_EXTRACTION_VERSION: MetadataExtractionVersion = "v2.0-semantic-pipeline";
 
@@ -375,6 +376,25 @@ export function inspectExcelEntryAnomalies(entry: ExcelBookEntry): TwoPassVerifi
     publisherYear: entry.publisherYear,
     isbn13: entry.isbn13,
   });
+}
+
+export function cleanCatalogueBookIdentity(metadata: NormalizedBookMetadata): NormalizedBookMetadata {
+  const authors = sanitizeAuthorCandidates(
+    (metadata.authors ?? []).map(normalizeBookFieldValue).filter(
+      (name) => !/^(?:unknown(?:\s+authors?)?|n\/?a|none|not available)$/i.test(name)
+    ),
+    { allowCorporate: true }
+  ).authors;
+  const title = normalizeBookFieldValue(metadata.title ?? "");
+  const invalidTitle = inspectMetadataAnomalies({ title, authors }).some(
+    (issue) => issue.field === "title" && issue.severity === "error"
+  );
+  return {
+    ...metadata,
+    title: invalidTitle ? "" : title,
+    subtitle: invalidTitle ? null : metadata.subtitle,
+    authors,
+  };
 }
 
 export function normalizedMetadataToComparable(meta: NormalizedBookMetadata): string {

@@ -6,6 +6,8 @@ import {
   EXACT_EXCEL_HEADERS,
   EXCEL_TEMPLATE_SHEET_NAMES,
   getCurrentDateInTimezone,
+  MISSING_BOOK_VALUE,
+  normalizeBookFieldValue,
 } from "@/lib/excel/constants";
 
 export interface ExportWorkbookOptions {
@@ -80,21 +82,17 @@ export async function generateExportWorkbook(
     const row = sheet1.getRow(rowNumber);
 
     const setTextCell = (col: number, val: string) => {
-      const trimmed = val.trim();
+      const trimmed = normalizeBookFieldValue(val);
       const cell = row.getCell(col);
-      if (trimmed) {
-        cell.value = trimmed;
-        cell.numFmt = "@";
-      } else {
-        cell.value = null;
-      }
+      cell.value = trimmed || MISSING_BOOK_VALUE;
+      cell.numFmt = "@";
       cell.font = { name: "Calibri", size: 11 };
     };
 
     const setDateCell = (col: number, val: string) => {
-      const trimmed = val.trim();
+      const trimmed = normalizeBookFieldValue(val);
       const cell = row.getCell(col);
-      cell.value = trimmed ? trimmed.slice(0, 10) : null;
+      cell.value = trimmed ? trimmed.slice(0, 10) : MISSING_BOOK_VALUE;
       cell.numFmt = "@";
       cell.font = { name: "Calibri", size: 11 };
     };
@@ -117,7 +115,7 @@ export async function generateExportWorkbook(
     // 8. Page
     const pageCell = row.getCell(8);
     const pageNum = entry.page.trim() ? Number(entry.page.trim()) : NaN;
-    pageCell.value = Number.isInteger(pageNum) && pageNum > 0 ? pageNum : null;
+    pageCell.value = Number.isInteger(pageNum) && pageNum > 0 ? pageNum : MISSING_BOOK_VALUE;
     pageCell.font = { name: "Calibri", size: 11 };
 
     // 9. Price
@@ -127,8 +125,8 @@ export async function generateExportWorkbook(
       priceCell.value = Number(priceNum.toFixed(2));
       priceCell.numFmt = "0.00";
     } else {
-      priceCell.value = null;
-      priceCell.numFmt = "0.00";
+      priceCell.value = MISSING_BOOK_VALUE;
+      priceCell.numFmt = "@";
     }
     priceCell.font = { name: "Calibri", size: 11 };
 

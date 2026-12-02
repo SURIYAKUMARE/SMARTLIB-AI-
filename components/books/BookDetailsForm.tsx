@@ -20,6 +20,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 import { inspectExcelEntryAnomalies } from "@/lib/metadata/fieldGuards";
+import { MISSING_BOOK_VALUE, normalizeBookFieldValue } from "@/lib/excel/constants";
 import type {
   ExcelBookEntry,
   FieldProvenance,
@@ -254,7 +255,7 @@ export function BookDetailsForm({
   };
 
   const getFieldStatus = (meta: FieldMeta): FieldStatus => {
-    const rawVal = String(entry[meta.key] ?? "").trim();
+    const rawVal = normalizeBookFieldValue(entry[meta.key] ?? "");
     if (meta.conflictKey && conflictByKey.has(meta.conflictKey) && !manuallyEdited.has(meta.key)) {
       return "conflicting";
     }
@@ -420,7 +421,11 @@ export function BookDetailsForm({
             const rawSource = meta.sourceKey ? fieldSources[meta.sourceKey] : undefined;
             const sourceLabel = rawSource ? COMPACT_SOURCE_NAMES[rawSource] ?? rawSource : undefined;
             const errorMsg = formErrors[meta.key];
-            const val = entry[meta.key] ?? "";
+            const rawValue = entry[meta.key] ?? "";
+            const isMissing = normalizeBookFieldValue(rawValue) === "";
+            const val = meta.type === "select" || meta.type === "date"
+              ? normalizeBookFieldValue(rawValue)
+              : rawValue;
 
             const deptOptions = settings.departments.map((d) => d.name);
             const locOptions = settings.locations.map((l) => l.name);
@@ -455,7 +460,7 @@ export function BookDetailsForm({
                   <div className="flex items-center gap-1.5">
                     {onToggleNotApplicable &&
                       OPTIONAL_NA_KEYS.has(meta.key) &&
-                      !val.trim() && (
+                      isMissing && (
                         <button
                           type="button"
                           onClick={() => onToggleNotApplicable(meta.key)}
@@ -474,7 +479,7 @@ export function BookDetailsForm({
                     value={val}
                     onChange={(e) => handleFieldEdit(meta.key, e.target.value)}
                   >
-                    <option value="">— Select Department —</option>
+                    <option value="">{MISSING_BOOK_VALUE}</option>
                     {val && !deptOptions.includes(val) && (
                       <option value={val}>{val}</option>
                     )}
@@ -490,7 +495,7 @@ export function BookDetailsForm({
                     value={val}
                     onChange={(e) => handleFieldEdit(meta.key, e.target.value)}
                   >
-                    <option value="">— Select Location —</option>
+                    <option value="">{MISSING_BOOK_VALUE}</option>
                     {val && !locOptions.includes(val) && (
                       <option value={val}>{val}</option>
                     )}
@@ -506,7 +511,7 @@ export function BookDetailsForm({
                     value={val}
                     onChange={(e) => handleFieldEdit(meta.key, e.target.value)}
                   >
-                    <option value="">— Select Type —</option>
+                    <option value="">{MISSING_BOOK_VALUE}</option>
                     <option value="Book">Book</option>
                     <option value="Ref">Ref</option>
                   </Select>
@@ -516,7 +521,7 @@ export function BookDetailsForm({
                     value={val}
                     onChange={(e) => handleFieldEdit(meta.key, e.target.value)}
                   >
-                    <option value="">— Select STATE —</option>
+                    <option value="">{MISSING_BOOK_VALUE}</option>
                     {val && !stateOptions.includes(val) && (
                       <option value={val}>{val}</option>
                     )}
@@ -540,7 +545,8 @@ export function BookDetailsForm({
                     }
                     value={val}
                     onChange={(e) => handleFieldEdit(meta.key, e.target.value)}
-                    placeholder={meta.placeholder ?? `Enter ${meta.excelLabel}`}
+                    placeholder={meta.key === "accessionNumber" ? "Enter Accession Number" : MISSING_BOOK_VALUE}
+                    title={meta.placeholder}
                     className={cn(
                       "h-9 text-sm bg-white",
                       (meta.key === "accessionNumber" ||
@@ -551,6 +557,9 @@ export function BookDetailsForm({
                         "font-mono tabular-nums"
                     )}
                   />
+                )}
+                {meta.type === "date" && isMissing && !meta.required && (
+                  <p className="mt-1 text-xs text-slate-500">{MISSING_BOOK_VALUE}</p>
                 )}
 
                 {conflict && (

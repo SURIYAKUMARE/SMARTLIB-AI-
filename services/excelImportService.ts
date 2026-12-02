@@ -4,6 +4,7 @@ import {
   EXACT_EXCEL_HEADERS,
   EXCEL_HEADER_TO_FIELD_MAP,
   createEmptyExcelBookEntry,
+  normalizeBookFieldValue,
 } from "@/lib/excel/constants";
 import { validateAccessionNumber } from "@/lib/barcode/accession";
 import { normalizeIsbn } from "@/services/isbnNormalizer";
@@ -292,14 +293,15 @@ export async function parseImportFile(
 
     rawCells.forEach((cellText, idx) => {
       const colIndex = idx + 1;
-      rowCellsMap[colIndex] = cellText;
+      const value = normalizeBookFieldValue(cellText);
+      rowCellsMap[colIndex] = value;
       const mapped = columnMapping[colIndex];
-      if (mapped && cellText.trim() !== "") {
+      if (mapped && value) {
         if (mapped === "bookType") {
-          const lower = cellText.trim().toLowerCase();
-          entry.bookType = lower === "ref" || lower === "reference" ? "Ref" : lower === "book" ? "Book" : (cellText.trim() as "Book" | "Ref");
+          const lower = value.toLowerCase();
+          entry.bookType = lower === "ref" || lower === "reference" ? "Ref" : lower === "book" ? "Book" : (value as "Book" | "Ref");
         } else {
-          entry[mapped] = cellText.trim();
+          entry[mapped] = value;
         }
       }
     });

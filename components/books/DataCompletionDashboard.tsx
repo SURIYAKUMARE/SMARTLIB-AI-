@@ -138,7 +138,7 @@ export function DataCompletionDashboard({
             </Badge>
           </div>
           <p className="mt-0.5 text-xs text-[#64748B]">
-            Real field completion across applicable columns — missing fields remain blank until
+            Real field completion across applicable columns — missing fields show NIL until
             verified or marked Not Applicable (N/A).
           </p>
         </div>

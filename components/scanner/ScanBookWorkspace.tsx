@@ -30,7 +30,7 @@ import {
   saveOfflineDraft,
 } from "@/services/offlineSyncService";
 import { mergeMultipleMetadata } from "@/lib/metadata/normalize";
-import { photoTitleConflictsWithCredit } from "@/lib/metadata/fieldGuards";
+import { cleanCatalogueBookIdentity, photoTitleConflictsWithCredit } from "@/lib/metadata/fieldGuards";
 import { ocrExtractionToNormalizedMetadata } from "@/services/bookOcrParser";
 import type {
   BarcodeFormat,
@@ -273,7 +273,7 @@ export function ScanBookWorkspace({
 
   const populateFromMetadata = React.useCallback(
     (
-      meta: NormalizedBookMetadata,
+      incoming: NormalizedBookMetadata,
       options: {
         scannedBarcode: string;
         format: BarcodeFormat;
@@ -281,6 +281,7 @@ export function ScanBookWorkspace({
         existingCopies?: number;
       }
     ) => {
+      const meta = cleanCatalogueBookIdentity(incoming);
       const preserveManual = preserveEditedNextRef.current;
       preserveEditedNextRef.current = false;
 
@@ -440,7 +441,7 @@ export function ScanBookWorkspace({
 
       const ocrMeta = ocrExtractionToNormalizedMetadata(extraction);
       const existingMeta = lastMetadata;
-      const merged = { ...(mergeMultipleMetadata([candidate?.metadata, ocrMeta, existingMeta]) ?? ocrMeta) };
+      const merged = cleanCatalogueBookIdentity(mergeMultipleMetadata([candidate?.metadata, ocrMeta, existingMeta]) ?? ocrMeta);
       if (photoTitleConflictsWithCredit(merged.title, merged.authors)) {
         merged.title = "";
         merged.subtitle = null;
@@ -859,7 +860,9 @@ export function ScanBookWorkspace({
         if (data.sourceReferences?.length) setSourceReferences(data.sourceReferences);
         if (data.discoveryMethod) setDiscoveryMethod(data.discoveryMethod);
 
+        if (data.metadata) data = { ...data, metadata: cleanCatalogueBookIdentity(data.metadata) };
         if (data.found && data.metadata) {
+          const missingIdentity = !data.metadata.title || data.metadata.authors.length === 0;
           if (data.isbn13) {
             void cacheMetadataOffline(data.isbn13, data.metadata);
           }
@@ -870,7 +873,7 @@ export function ScanBookWorkspace({
             existingCopies: data.existingCopiesCount,
           });
           if (data.verificationReport) setVerificationReport(data.verificationReport);
-          if (data.requiresPhotoFallback) {
+          if (data.requiresPhotoFallback || missingIdentity) {
             setNotFoundState({
               rawBarcode: localValidation.rawBarcode,
               detectedFormat: data.detectedFormat,
@@ -881,7 +884,7 @@ export function ScanBookWorkspace({
               autoOpenPhotoFallback: false,
             });
           }
-          if (data.requiresPhotoFallback && (!data.metadata.title?.trim() || !data.metadata.authors?.length)) {
+          if (missingIdentity) {
             setScannerMode("camera");
             setCameraScanMode("ai_book");
           }
@@ -903,6 +906,7 @@ export function ScanBookWorkspace({
             fastVerifiedSave &&
             (data.source === "local_db" || data.source === "excel_import") &&
             data.metadata.conflicts.length === 0 &&
+            !missingIdentity &&
             !data.requiresPhotoFallback
           ) {
             toast({

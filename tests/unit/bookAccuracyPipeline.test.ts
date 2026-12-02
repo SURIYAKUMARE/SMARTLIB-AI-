@@ -684,7 +684,7 @@ describe("SmartLib AI Book Identification & Verification Pipeline (v2.0)", () =>
     expect(sheet1.getRow(3).getCell(4).value).toBe("Author One");
     expect(sheet1.getRow(3).getCell(5).value).toBe("Author Two");
     expect(sheet1.getRow(3).getCell(6).value).toBe("Author Three");
-    expect(sheet1.getRow(3).getCell(9).value).toBeNull();
+    expect(sheet1.getRow(3).getCell(9).value).toBe("NIL");
     expect(inspectMetadataAnomalies({ title: "Robert Martin", authors: ["Robert Martin"] })[0].code).toBe(
       "title_equals_author"
     );

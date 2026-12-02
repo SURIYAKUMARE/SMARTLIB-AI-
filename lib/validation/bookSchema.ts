@@ -1,12 +1,14 @@
 import { z } from "zod";
+import { normalizeBookFieldValue } from "@/lib/excel/constants";
 
-const optionalDateString = z
-  .string()
-  .trim()
+const missingAsEmpty = (value: unknown) => typeof value === "string" ? normalizeBookFieldValue(value) : value;
+const textField = (max: number) => z.preprocess(missingAsEmpty, z.string().max(max).default(""));
+
+const optionalDateString = z.preprocess(missingAsEmpty, z.string()
   .refine(
     (val) => val === "" || /^\d{4}-\d{2}-\d{2}$/.test(val),
     "Date must be formatted as YYYY-MM-DD"
-  );
+  ));
 
 export const bookEntryFormSchema = z.object({
   accessionNumber: z
@@ -18,47 +20,41 @@ export const bookEntryFormSchema = z.object({
       /^[A-Za-z0-9][A-Za-z0-9\-_/.]{0,63}$/,
       "Use letters, numbers, or - _ / . (must start with letter or digit)"
     ),
-  title: z.string().trim().min(1, "Title is required").max(500),
-  subTitle: z.string().trim().max(500).default(""),
-  author1: z.string().trim().max(200).default(""),
-  auth2: z.string().trim().max(200).default(""),
-  auth3: z.string().trim().max(200).default(""),
-  callNumber: z.string().trim().max(120).default(""),
-  page: z
-    .string()
-    .trim()
+  title: z.preprocess(missingAsEmpty, z.string().min(1, "Title is required").max(500)),
+  subTitle: textField(500),
+  author1: textField(200),
+  auth2: textField(200),
+  auth3: textField(200),
+  callNumber: textField(120),
+  page: z.preprocess(missingAsEmpty, z.string()
     .refine(
       (val) => val === "" || (/^\d+$/.test(val) && Number(val) > 0 && Number(val) <= 50000),
       "Page must be a positive whole number"
-    ),
-  price: z
-    .string()
-    .trim()
+    )),
+  price: z.preprocess(missingAsEmpty, z.string()
     .refine(
       (val) => val === "" || (/^\d+(\.\d{1,2})?$/.test(val) && Number(val) >= 0),
       "Price must be a valid non-negative amount (up to 2 decimals)"
-    ),
-  edition: z.string().trim().max(120).default(""),
-  volume: z.string().trim().max(120).default(""),
+    )),
+  edition: textField(120),
+  volume: textField(120),
   dateOfEntry: optionalDateString.refine((val) => val.length > 0, "Date of Entry is required"),
-  isbn13: z.string().trim().max(32).default(""),
-  publisherName: z.string().trim().max(250).default(""),
-  publisherYear: z
-    .string()
-    .trim()
+  isbn13: textField(32),
+  publisherName: textField(250),
+  publisherYear: z.preprocess(missingAsEmpty, z.string()
     .refine(
       (val) => val === "" || /^\d{4}$/.test(val),
       "Publisher Year must be a 4-digit year"
-    ),
-  publisherPlace: z.string().trim().max(200).default(""),
-  subjectName: z.string().trim().max(250).default(""),
-  keyword: z.string().trim().max(500).default(""),
-  department: z.string().trim().max(150).default(""),
-  location: z.string().trim().max(150).default(""),
-  bookType: z.enum(["", "Book", "Ref"]).default(""),
-  billNumber: z.string().trim().max(120).default(""),
+    )),
+  publisherPlace: textField(200),
+  subjectName: textField(250),
+  keyword: textField(500),
+  department: textField(150),
+  location: textField(150),
+  bookType: z.preprocess(missingAsEmpty, z.enum(["", "Book", "Ref"]).default("")),
+  billNumber: textField(120),
   billDate: optionalDateString.default(""),
-  state: z.string().trim().max(100).default(""),
+  state: textField(100),
 });
 
 export type BookEntryFormValues = z.infer<typeof bookEntryFormSchema>;
