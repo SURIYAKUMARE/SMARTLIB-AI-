@@ -700,12 +700,12 @@ describe("SmartLib AI Book Identification & Verification Pipeline (v2.0)", () =>
     expect(normalizeGeminiModelName("models/gemini-2.0-flash")).toBe("gemini-2.0-flash");
     expect(getGeminiCandidateModels("gemini-1.5-flash")).toEqual([
       "gemini-2.5-flash",
+      "gemini-3.8-flash",
       "gemini-2.5-flash-lite",
       "gemini-2.0-flash",
-      "gemini-2.5-pro",
     ]);
 
-    // Case A: 429 quota on gemini-2.5-flash automatically falls back to gemini-2.5-flash-lite and succeeds
+    // Case A: 429 quota on gemini-2.5-flash automatically falls back to gemini-3.8-flash and succeeds
     const fetchFallback = vi
       .spyOn(globalThis, "fetch")
       .mockImplementationOnce(async () =>
@@ -731,7 +731,7 @@ describe("SmartLib AI Book Identification & Verification Pipeline (v2.0)", () =>
       buildBody: () => ({ contents: [{ parts: [{ text: "Test" }] }] }),
     });
     expect(okFallback.ok).toBe(true);
-    expect(okFallback.model).toBe("gemini-2.5-flash-lite");
+    expect(okFallback.model).toBe("gemini-3.8-flash");
     expect(fetchFallback).toHaveBeenCalledTimes(2);
 
     vi.restoreAllMocks();

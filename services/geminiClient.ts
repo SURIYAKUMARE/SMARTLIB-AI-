@@ -3,9 +3,9 @@ import { cleanEnvKey } from "@/lib/ai/config";
 
 export const GEMINI_WORKING_FALLBACK_MODELS = [
   "gemini-2.5-flash",
+  "gemini-3.8-flash",
   "gemini-2.5-flash-lite",
   "gemini-2.0-flash",
-  "gemini-2.5-pro",
 ] as const;
 
 const DEPRECATED_GEMINI_MODEL_MAP: Record<string, string> = {
@@ -18,10 +18,11 @@ const DEPRECATED_GEMINI_MODEL_MAP: Record<string, string> = {
   "gemini-1.5-flash-001": "gemini-2.5-flash",
   "gemini-1.5-flash-002": "gemini-2.5-flash",
   "gemini-1.5-flash-8b": "gemini-2.5-flash-lite",
-  "gemini-1.5-pro": "gemini-2.5-pro",
-  "gemini-1.5-pro-latest": "gemini-2.5-pro",
-  "gemini-1.5-pro-001": "gemini-2.5-pro",
-  "gemini-1.5-pro-002": "gemini-2.5-pro",
+  "gemini-1.5-pro": "gemini-3.8-flash",
+  "gemini-1.5-pro-latest": "gemini-3.8-flash",
+  "gemini-1.5-pro-001": "gemini-3.8-flash",
+  "gemini-1.5-pro-002": "gemini-3.8-flash",
+  "gemini-2.5-pro": "gemini-3.8-flash",
 };
 
 /**
@@ -154,8 +155,79 @@ function classifyGeminiHttpError(
   };
 }
 
+interface DiscoveredModelsCache {
+  keyPrefix: string;
+  expiresAt: number;
+  models: string[];
+}
+
+let discoveredModelsCache: DiscoveredModelsCache | null = null;
+
 /**
- * Calls Gemini `generateContent` across the configured model and active fallback models.
+ * Fetches live generateContent-capable Gemini models for an API key cleanly (cached 10 minutes),
+ * filtering out embedding/imagen/tts/robotics models so text/vision/search calls find working models.
+ */
+export async function listAvailableGeminiModels(
+  apiKey: string,
+  signal?: AbortSignal
+): Promise<string[]> {
+  if (!apiKey) return [];
+  const keyPrefix = apiKey.slice(0, 10);
+  if (
+    discoveredModelsCache &&
+    discoveredModelsCache.keyPrefix === keyPrefix &&
+    discoveredModelsCache.expiresAt > Date.now()
+  ) {
+    return discoveredModelsCache.models;
+  }
+
+  try {
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`,
+      { signal: signal ?? AbortSignal.timeout(6_000), cache: "no-store" }
+    );
+    if (!res.ok) return [];
+    const body = (await res.json()) as {
+      models?: Array<{
+        name?: string;
+        supportedGenerationMethods?: string[];
+      }>;
+    };
+
+    const models = (body.models ?? [])
+      .filter((m) => (m.supportedGenerationMethods ?? []).includes("generateContent"))
+      .map((m) => (m.name ?? "").replace(/^models\//i, "").trim())
+      .filter(
+        (name) =>
+          name.startsWith("gemini") &&
+          !/embedding|imagen|veo|tts|audio|live|aqa|robotics|computer-use/i.test(name)
+      );
+
+    // Prefer flash / latest stable models first
+    models.sort((a, b) => {
+      const score = (n: string) =>
+        (n.includes("2.5-flash") && !n.includes("lite") ? 100 : 0) +
+        (n.includes("flash") && !n.includes("lite") ? 50 : 0) +
+        (n.includes("3.") ? 40 : 0) +
+        (n.includes("2.5") ? 30 : 0) +
+        (n.includes("lite") ? 10 : 0);
+      return score(b) - score(a);
+    });
+
+    discoveredModelsCache = {
+      keyPrefix,
+      expiresAt: Date.now() + 10 * 60 * 1000,
+      models,
+    };
+    return models;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Calls Gemini `generateContent` across the configured model, active fallback models, and
+ * dynamically discovered available Gemini models if needed.
  * Handles 404/retired-model fallback, 429 per-model quota fallback, 400 schema fallback,
  * and immediate fail-fast with clear diagnostics on 401/403 API key restrictions.
  */
@@ -167,100 +239,138 @@ export async function callGeminiGenerateContent(options: {
   timeoutMs?: number;
   stripSchemaOn400?: boolean;
 }): Promise<GeminiGenerateResult> {
-  const models = getGeminiCandidateModels(options.primaryModel);
+  const staticModels = getGeminiCandidateModels(options.primaryModel);
+  const attempted = new Set<string>();
   const timeoutMs = options.timeoutMs ?? 20_000;
 
   let lastStatus = 502;
   let lastCategory: ProviderErrorCategory = "server_error";
   let lastError = "Gemini API request failed.";
-  let lastModel = models[0] ?? "gemini-2.5-flash";
+  let lastModel = staticModels[0] ?? "gemini-2.5-flash";
+  const quotaState: { first: { status: number; error: string; model: string } | null } = {
+    first: null,
+  };
 
-  for (const model of models) {
-    if (options.signal?.aborted) {
-      return {
-        ok: false,
-        httpStatus: 499,
-        model,
-        errorCategory: "network_error",
-        error: "Gemini request cancelled.",
-      };
-    }
+  const tryCandidateList = async (candidateList: string[]): Promise<GeminiGenerateResult | null> => {
+    for (const model of candidateList) {
+      if (attempted.has(model)) continue;
+      attempted.add(model);
 
-    lastModel = model;
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-      model
-    )}:generateContent?key=${encodeURIComponent(options.apiKey)}`;
+      if (options.signal?.aborted) {
+        return {
+          ok: false,
+          httpStatus: 499,
+          model,
+          errorCategory: "network_error",
+          error: "Gemini request cancelled.",
+        };
+      }
 
-    const schemaModes = options.stripSchemaOn400 ? [true, false] : [true];
-    let tryNextModel = false;
+      lastModel = model;
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+        model
+      )}:generateContent?key=${encodeURIComponent(options.apiKey)}`;
 
-    for (let sIdx = 0; sIdx < schemaModes.length; sIdx++) {
-      const useSchema = schemaModes[sIdx];
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-      const onExternalAbort = () => controller.abort();
-      options.signal?.addEventListener("abort", onExternalAbort, { once: true });
+      const schemaModes = options.stripSchemaOn400 ? [true, false] : [true];
+      let tryNextModel = false;
 
-      try {
-        const res = await fetch(endpoint, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          signal: controller.signal,
-          body: JSON.stringify(options.buildBody({ useSchema })),
-          cache: "no-store",
-        });
+      for (let sIdx = 0; sIdx < schemaModes.length; sIdx++) {
+        const useSchema = schemaModes[sIdx];
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        const onExternalAbort = () => controller.abort();
+        options.signal?.addEventListener("abort", onExternalAbort, { once: true });
 
-        if (res.ok) {
-          const data = (await res.json()) as Record<string, unknown>;
-          return { ok: true, httpStatus: 200, model, data };
+        try {
+          const res = await fetch(endpoint, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            signal: controller.signal,
+            body: JSON.stringify(options.buildBody({ useSchema })),
+            cache: "no-store",
+          });
+
+          if (res.ok) {
+            const data = (await res.json()) as Record<string, unknown>;
+            return { ok: true, httpStatus: 200, model, data };
+          }
+
+          const errPayload = (await res.json().catch(() => null)) as GeminiApiErrorPayload | null;
+          const classified = classifyGeminiHttpError(res.status, errPayload);
+          lastStatus = res.status;
+          lastCategory = classified.category;
+          lastError = classified.message;
+
+          if (res.status === 429 && !quotaState.first) {
+            quotaState.first = { status: 429, error: classified.message, model };
+          }
+
+          if (classified.shouldRetryWithoutSchema && useSchema && sIdx + 1 < schemaModes.length) {
+            continue;
+          }
+
+          if (!classified.shouldTryNextModel) {
+            return {
+              ok: false,
+              httpStatus: lastStatus,
+              model,
+              errorCategory: lastCategory,
+              error: lastError,
+            };
+          }
+
+          tryNextModel = true;
+          break;
+        } catch (err) {
+          if (options.signal?.aborted) {
+            return {
+              ok: false,
+              httpStatus: 499,
+              model,
+              errorCategory: "network_error",
+              error: "Gemini request cancelled.",
+            };
+          }
+          lastStatus = 502;
+          lastCategory = "network_error";
+          lastError = err instanceof Error ? err.message : "Gemini network request failed.";
+          tryNextModel = true;
+          break;
+        } finally {
+          clearTimeout(timer);
+          options.signal?.removeEventListener("abort", onExternalAbort);
         }
+      }
 
-        const errPayload = (await res.json().catch(() => null)) as GeminiApiErrorPayload | null;
-        const classified = classifyGeminiHttpError(res.status, errPayload);
-        lastStatus = res.status;
-        lastCategory = classified.category;
-        lastError = classified.message;
-
-        if (classified.shouldRetryWithoutSchema && useSchema && sIdx + 1 < schemaModes.length) {
-          continue;
-        }
-
-        if (!classified.shouldTryNextModel) {
-          return {
-            ok: false,
-            httpStatus: lastStatus,
-            model,
-            errorCategory: lastCategory,
-            error: lastError,
-          };
-        }
-
-        tryNextModel = true;
+      if (!tryNextModel) {
         break;
-      } catch (err) {
-        if (options.signal?.aborted) {
-          return {
-            ok: false,
-            httpStatus: 499,
-            model,
-            errorCategory: "network_error",
-            error: "Gemini request cancelled.",
-          };
-        }
-        lastStatus = 502;
-        lastCategory = "network_error";
-        lastError = err instanceof Error ? err.message : "Gemini network request failed.";
-        tryNextModel = true;
-        break;
-      } finally {
-        clearTimeout(timer);
-        options.signal?.removeEventListener("abort", onExternalAbort);
       }
     }
+    return null;
+  };
 
-    if (!tryNextModel) {
-      break;
+  const staticResult = await tryCandidateList(staticModels);
+  if (staticResult) return staticResult;
+
+  // If static list exhausted on 404/429, dynamically query available Gemini models for this API key
+  if (!options.signal?.aborted && (lastStatus === 404 || lastStatus === 429)) {
+    const liveModels = await listAvailableGeminiModels(options.apiKey, options.signal);
+    const dynamicExtras = liveModels.filter((m) => !attempted.has(m)).slice(0, 4);
+    if (dynamicExtras.length > 0) {
+      const dynamicResult = await tryCandidateList(dynamicExtras);
+      if (dynamicResult) return dynamicResult;
     }
+  }
+
+  // Never let a fallback model 404 mask a primary 429 quota error
+  if (quotaState.first && lastStatus === 404) {
+    return {
+      ok: false,
+      httpStatus: 429,
+      model: quotaState.first.model,
+      errorCategory: "rate_limit",
+      error: quotaState.first.error,
+    };
   }
 
   return {
@@ -273,7 +383,7 @@ export async function callGeminiGenerateContent(options: {
 }
 
 /**
- * Lightweight live diagnostic check of configured `GEMINI_API_KEY` + active model.
+ * Lightweight live diagnostic check of configured `GEMINI_API_KEY` + active model + available models.
  */
 export async function checkGeminiLiveHealth(
   apiKey: string,
@@ -282,6 +392,7 @@ export async function checkGeminiLiveHealth(
   working: boolean;
   httpStatus: number;
   activeModel: string;
+  availableModels: string[];
   message: string;
 }> {
   if (!apiKey) {
@@ -289,24 +400,29 @@ export async function checkGeminiLiveHealth(
       working: false,
       httpStatus: 501,
       activeModel: normalizeGeminiModelName(primaryModel),
+      availableModels: [],
       message: "GEMINI_API_KEY is not configured.",
     };
   }
 
-  const res = await callGeminiGenerateContent({
-    apiKey,
-    primaryModel,
-    timeoutMs: 10_000,
-    buildBody: () => ({
-      contents: [{ parts: [{ text: "Reply OK" }] }],
-      generationConfig: { maxOutputTokens: 8, temperature: 0 },
+  const [availableModels, res] = await Promise.all([
+    listAvailableGeminiModels(apiKey),
+    callGeminiGenerateContent({
+      apiKey,
+      primaryModel,
+      timeoutMs: 10_000,
+      buildBody: () => ({
+        contents: [{ parts: [{ text: "Reply OK" }] }],
+        generationConfig: { maxOutputTokens: 8, temperature: 0 },
+      }),
     }),
-  });
+  ]);
 
   return {
     working: res.ok,
     httpStatus: res.httpStatus,
     activeModel: res.model,
+    availableModels: availableModels.slice(0, 12),
     message: res.ok
       ? `Gemini active (${res.model})`
       : res.error ?? `Gemini failed (HTTP ${res.httpStatus})`,
