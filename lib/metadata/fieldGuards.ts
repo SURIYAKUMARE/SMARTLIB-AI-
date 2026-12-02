@@ -2,6 +2,7 @@ import type {
   ExcelBookEntry,
   MetadataExtractionVersion,
   NormalizedBookMetadata,
+  OcrFieldResult,
   TwoPassVerificationIssue,
 } from "@/types";
 import { normalizeTextList } from "@/lib/metadata/normalize";
@@ -32,7 +33,7 @@ const PRICE_PATTERN_RX =
 const STANDALONE_YEAR_RX = /^(?:1[4-9]\d{2}|20[0-3]\d)$/;
 
 const UNTITLED_PLACEHOLDER_RX =
-  /^(?:untitled(?:\s+book)?|unmatched\s+barcode(?:\s*\([^)]*\))?|unknown\s+title|n\/?a|none|test\s+book|\s*)$/i;
+  /^(?:untitled(?:\s+book)?|unmatched\s+barcode(?:\s*\([^)]*\))?|unknown\s+title|n\/?a|nil|none|test\s+book|\s*)$/i;
 
 export function containsIsbnPattern(text?: string | null): boolean {
   if (!text) return false;
@@ -237,13 +238,37 @@ function comparableName(v?: string | null): string {
 }
 
 export function photoTitleConflictsWithCredit(title: string, credits: string[]): boolean {
-  const normalizedTitle = comparableName(title).replace(/\s/g, "");
   return (
     AUTHOR_ROLE_PREFIX_RX.test(title) ||
     looksLikeNonAuthorRoleCredit(title) ||
-    (normalizedTitle.length > 0 &&
-      credits.some((credit) => comparableName(credit).replace(/\s/g, "") === normalizedTitle))
+    credits.some((credit) => sameBookIdentityText(title, credit))
   );
+}
+
+export function sameBookIdentityText(left: string, right: string): boolean {
+  const value = comparableName(left).replace(/\s/g, "");
+  return value.length > 0 && value === comparableName(right).replace(/\s/g, "");
+}
+
+export function resolvePhotoBookTitle(
+  ocrTitle: OcrFieldResult | undefined,
+  visionTitle: OcrFieldResult | undefined,
+  credits: string[]
+): { title: OcrFieldResult | undefined; conflict: boolean } {
+  const usable = (field: OcrFieldResult | undefined): field is OcrFieldResult => Boolean(
+    field && field.confidence !== "low" && !photoTitleConflictsWithCredit(field.value, credits) &&
+    !inspectMetadataAnomalies({ title: field.value }).some((issue) => issue.severity === "error")
+  );
+  const ocr = usable(ocrTitle) ? ocrTitle : undefined;
+  const vision = usable(visionTitle) && ["title_page", "front_cover", "copyright_page"].includes(visionTitle.sourcePage)
+    ? visionTitle : undefined;
+  if (!ocr || !vision) return { title: ocr ?? vision, conflict: false };
+  if (sameBookIdentityText(ocr.value, vision.value)) return { title: ocr, conflict: false };
+  if (vision.sourcePage === "title_page" && ocr.sourcePage !== "title_page" &&
+    vision.originalOcrText && sameBookIdentityText(vision.originalOcrText, vision.value)) {
+    return { title: vision, conflict: true };
+  }
+  return { title: ocr, conflict: true };
 }
 
 /**

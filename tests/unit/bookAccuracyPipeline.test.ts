@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import ExcelJS from "exceljs";
-import { parseOcrBookPages, formatOcrLayoutHint } from "@/services/bookOcrParser";
+import { parseOcrBookPages, parseEditedBookOcr, formatOcrLayoutHint } from "@/services/bookOcrParser";
 import {
   analyzeBookPhotosWithGemini,
   analyzeBookPhotosWithOpenAI,
@@ -54,6 +54,19 @@ describe("SmartLib AI Book Identification & Verification Pipeline (v2.0)", () =>
     expect(extraction.title?.sourcePage).toBe("front_cover");
     expect(extraction.authors).toEqual(["R Kumar"]);
     expect(extraction.publisherYear?.value).toBe("2021");
+  });
+
+  it("uses the corrected printed title and preserves page roles when reparsing edited OCR", () => {
+    const result = parseEditedBookOcr(
+      "[BACK_COVER]\nOther Books\n[DOCUMENT]\n" +
+      "[TITLE_PAGE]\nTitle: Field Guide to Botany\nWritten by Maya Bennett\n" +
+      "[COPYRIGHT_PAGE]\nFirst Edition: 2024\nPublished by Lantern Press",
+      "back_cover"
+    );
+    expect(result.title).toMatchObject({ value: "Field Guide to Botany", sourcePage: "title_page" });
+    expect(result.authors).toEqual(["Maya Bennett"]);
+    expect(result.publisherYear?.value).toBe("2024");
+    expect(parseEditedBookOcr("Invoice from Test Bookseller\nTotal INR 400", "purchase_invoice").title).toBeUndefined();
   });
 
   it("uses a corroborated copyright title and excludes other books and publisher contact details", () => {

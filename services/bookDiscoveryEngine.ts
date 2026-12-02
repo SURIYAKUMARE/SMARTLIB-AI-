@@ -1423,12 +1423,14 @@ export async function searchOnlineAfterPhotoCapture(options: {
   // Never auto-accept weak unverified or edition-mismatched results over reliable physical-book evidence
   const anchor =
     evaluated.find(
-      (c) => c.verdict === "exact_edition_match" || c.verdict === "partial_match"
+      (c) => c.mismatchReasons.length === 0 &&
+        (c.verdict === "exact_edition_match" || c.verdict === "partial_match")
     ) ?? null;
   const mergeGroup: ProvenanceCandidate[] = anchor
     ? evaluated
         .filter(
           (c) =>
+            c.mismatchReasons.length === 0 &&
             (c.verdict === "exact_edition_match" || c.verdict === "partial_match") &&
             isSameBookAsAnchor(anchor.metadata, c.metadata)
         )

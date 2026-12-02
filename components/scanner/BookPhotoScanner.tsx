@@ -24,12 +24,12 @@ import { preprocessBookImage, type CropRegionPct } from "@/lib/ocr/imagePreproce
 import {
   extractStructuredOcrSummary,
   formatOcrLayoutHint,
-  parseOcrBookPages,
   type OcrPageInput,
 } from "@/services/ocrService";
 import { inspectScannedBarcode } from "@/services/isbnValidator";
 import { normalizeIsbn } from "@/services/isbnNormalizer";
-import { photoTitleConflictsWithCredit } from "@/lib/metadata/fieldGuards";
+import { photoTitleConflictsWithCredit, resolvePhotoBookTitle, sameBookIdentityText } from "@/lib/metadata/fieldGuards";
+import { parseEditedBookOcr } from "@/services/bookOcrParser";
 import type {
   FieldVerificationLabel,
   OcrExtractionResult,
@@ -225,6 +225,7 @@ export function BookPhotoScanner({
   scannedIsbn13,
   onBarcodeDetectedOnBackCover,
   onApplyExtraction,
+  onUseExtractedTitle,
   onSearchWithExtracted,
   onSelectOnlineCandidate,
 }: {
@@ -238,6 +239,7 @@ export function BookPhotoScanner({
   scannedIsbn13?: string | null;
   onBarcodeDetectedOnBackCover?: (rawBarcode: string) => void;
   onApplyExtraction: (result: OcrExtractionResult) => void;
+  onUseExtractedTitle?: (title: string) => void;
   onSearchWithExtracted: (query: string, type: "title" | "author" | "isbn") => void;
   onSelectOnlineCandidate?: (
     candidate: SecondarySearchCandidate,
@@ -640,6 +642,7 @@ export function BookPhotoScanner({
       }
 
       const pageInputs: OcrPageInput[] = [];
+      const orientedVisionImages = new Map<string, string>();
       try {
         const { createWorker } = await import("tesseract.js");
         worker = await createWorker(ocrLanguage, 1, {
@@ -688,6 +691,7 @@ export function BookPhotoScanner({
                 imageHeight = upright.height;
                 imageWidth = upright.width;
                 rotation = angle;
+                orientedVisionImages.set(photo.id, upright.base64Jpeg);
               }
             }
           }
@@ -740,7 +744,7 @@ export function BookPhotoScanner({
               Number(CORE_CAPTURE_CARDS.some((card) => card.pageType === a.pageType))
             ).slice(0, 6).map((p) => ({
               pageType: p.pageType,
-              base64Jpeg: p.base64Jpeg,
+              base64Jpeg: orientedVisionImages.get(p.id) ?? p.base64Jpeg,
             })),
             ocrTextHint: layoutHint.slice(0, 20_000) || undefined,
           }),
@@ -817,19 +821,44 @@ export function BookPhotoScanner({
 
           const visionConflicts = vBody.conflictingFields ?? [];
           const visionTitle = visionConflicts.includes("title") ? null : ext.title;
-          const visionAuthors = visionConflicts.includes("authors") ? undefined : ext.authors;
+          const ocrTitle = finalExtraction.title;
+          const titleEvidence = vBody.fieldEvidence?.title;
+          const titleSource = photos.find((photo) => photo.pageType === titleEvidence?.sourcePage)?.pageType ?? srcPage;
+          const visionField = visionTitle ? {
+            value: visionTitle,
+            confidence: "medium" as const,
+            sourcePage: titleSource,
+            originalOcrText: titleEvidence?.originalText ?? undefined,
+          } : undefined;
+          const resolvedTitle = resolvePhotoBookTitle(ocrTitle, visionField, [
+            ...finalExtraction.authors, ...(ext.editors ?? []), ...(ext.translators ?? []),
+          ]);
+          const visionAuthors = visionConflicts.includes("authors") ? [] : (ext.authors ?? []).filter(
+            (name) => !resolvedTitle.title || !sameBookIdentityText(name, resolvedTitle.title.value)
+          );
+          const ocrAuthors = finalExtraction.authors;
+          const authorConflict = ocrAuthors.length > 0 && visionAuthors.length > 0 && !
+            ocrAuthors.some((author) => visionAuthors.some((name) => sameBookIdentityText(author, name)));
+          const useVisionAuthors = visionAuthors.length > 0 && !(authorConflict && finalExtraction.authorsConfidence === "high");
+          const useVisionTitle = resolvedTitle.title === visionField && Boolean(visionField);
+          const shareTitle = Boolean(ocrTitle && visionField && sameBookIdentityText(ocrTitle.value, visionField.value));
+          if (resolvedTitle.title === ocrTitle && ocrTitle) {
+            if (finalExtraction.fieldEvidence?.title) nextEvidence.title = finalExtraction.fieldEvidence.title;
+            else delete nextEvidence.title;
+          }
+          if (!useVisionAuthors && finalExtraction.fieldEvidence?.authors) {
+            nextEvidence.authors = finalExtraction.fieldEvidence.authors;
+          }
           finalExtraction = {
             ...finalExtraction,
             engine:
               ext.engine === "openai_vision" ? "tesseract+openai" : "tesseract+gemini",
-            title: visionTitle
-              ? { value: visionTitle, confidence: "high", sourcePage: srcPage }
-              : finalExtraction.title,
-            subtitle: ext.subtitle
-              ? { value: ext.subtitle, confidence: "high", sourcePage: srcPage }
-              : finalExtraction.subtitle,
-            authors: visionAuthors?.length ? visionAuthors : finalExtraction.authors,
-            authorsConfidence: visionAuthors?.length ? "high" : finalExtraction.authorsConfidence,
+            title: resolvedTitle.title,
+            subtitle: resolvedTitle.title && ext.subtitle && (useVisionTitle || (shareTitle && !finalExtraction.subtitle))
+              ? { value: ext.subtitle, confidence: "medium", sourcePage: titleSource }
+              : !resolvedTitle.title || useVisionTitle ? undefined : finalExtraction.subtitle,
+            authors: useVisionAuthors ? visionAuthors : ocrAuthors,
+            authorsConfidence: useVisionAuthors ? "medium" : finalExtraction.authorsConfidence,
             editors: ext.editors?.length ? ext.editors : finalExtraction.editors,
             translators: ext.translators?.length ? ext.translators : finalExtraction.translators,
             isbn13: finalExtraction.isbn13 ?? (ext.isbn13
@@ -877,13 +906,17 @@ export function BookPhotoScanner({
               ? { value: ext.billDate, confidence: "medium", sourcePage: "purchase_invoice" }
               : finalExtraction.billDate,
             fieldEvidence: nextEvidence,
-            conflictingFields: vBody.conflictingFields ?? finalExtraction.conflictingFields,
+            conflictingFields: [...new Set([
+              ...visionConflicts,
+              ...(resolvedTitle.conflict ? ["title"] : []),
+              ...(authorConflict ? ["authors"] : []),
+            ])],
             missingFields: vBody.missingFields ?? finalExtraction.missingFields,
             coverMismatchDetected: mismatchFlag,
             coverMismatchReason: mismatchText,
             verificationReport: vBody.verificationReport,
-            suggestedTitleQuery: ext.title ?? finalExtraction.suggestedTitleQuery,
-            suggestedAuthorQuery: ext.authors?.[0] ?? finalExtraction.suggestedAuthorQuery,
+            suggestedTitleQuery: resolvedTitle.title?.value ?? "",
+            suggestedAuthorQuery: useVisionAuthors ? visionAuthors[0] : finalExtraction.suggestedAuthorQuery,
           };
           setExtraction(finalExtraction);
           const engLabel = ext.engine === "openai_vision" ? "OpenAI Vision" : "Gemini Vision";
@@ -1047,14 +1080,15 @@ export function BookPhotoScanner({
   }, [reanalyzeTrigger, photos.length, runFullPhotoAnalysisAndSearch]);
 
   const handleReparseAndResearch = async () => {
-    const fallbackPage: OcrPageInput = {
-      pageType: photos[0]?.pageType ?? "front_cover",
-      text: editableText,
-      confidence: 80,
-      rotationApplied: 0,
-    };
-    const parsed = parseOcrBookPages([fallbackPage]);
+    const parsed = parseEditedBookOcr(editableText, photos[0]?.pageType ?? "front_cover");
+    if (scannedIsbn13 && parsed.isbn13?.value && parsed.isbn13.value !== scannedIsbn13) {
+      setError("The edited ISBN does not match the scanned barcode. Check the ISBN and try again.");
+      return;
+    }
+    setError(null);
     setExtraction(parsed);
+    setUncertainFields(parsed.lowConfidenceFields ?? []);
+    if (parsed.title && parsed.title.confidence !== "low") onApplyExtraction(parsed);
     await runSecondaryOnlineSearch(parsed);
   };
 
@@ -1727,6 +1761,17 @@ export function BookPhotoScanner({
                 <CheckCircle2 className="h-3.5 w-3.5" />
                 <span>Populate Form From Photos Only</span>
               </Button>
+              {onUseExtractedTitle && extraction.title && extraction.title.confidence !== "low" && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={analyzingAndSearching || extraction.coverMismatchDetected}
+                  onClick={() => onUseExtractedTitle(extraction.title!.value)}
+                >
+                  Use Extracted Title
+                </Button>
+              )}
               {extraction.suggestedTitleQuery && (
                 <Button
                   type="button"

@@ -30,7 +30,7 @@ import {
   saveOfflineDraft,
 } from "@/services/offlineSyncService";
 import { mergeMultipleMetadata } from "@/lib/metadata/normalize";
-import { cleanCatalogueBookIdentity, photoTitleConflictsWithCredit } from "@/lib/metadata/fieldGuards";
+import { cleanCatalogueBookIdentity, photoTitleConflictsWithCredit, sameBookIdentityText } from "@/lib/metadata/fieldGuards";
 import { ocrExtractionToNormalizedMetadata } from "@/services/bookOcrParser";
 import type {
   BarcodeFormat,
@@ -441,7 +441,17 @@ export function ScanBookWorkspace({
 
       const ocrMeta = ocrExtractionToNormalizedMetadata(extraction);
       const existingMeta = lastMetadata;
-      const merged = cleanCatalogueBookIdentity(mergeMultipleMetadata([candidate?.metadata, ocrMeta, existingMeta]) ?? ocrMeta);
+      const catalogueMeta = candidate ? cleanCatalogueBookIdentity(candidate.metadata) : undefined;
+      const combined = mergeMultipleMetadata([catalogueMeta, ocrMeta, existingMeta]) ?? ocrMeta;
+      const printedTitle = extraction.title;
+      const titlesDiffer = printedTitle && printedTitle.confidence !== "low" && combined.title &&
+        !sameBookIdentityText(printedTitle.value, combined.title);
+      const merged = cleanCatalogueBookIdentity(titlesDiffer ? {
+        ...combined,
+        title: printedTitle.value,
+        subtitle: ocrMeta.subtitle,
+        field_sources: { ...combined.field_sources, title: ocrMeta.field_sources.title },
+      } : combined);
       if (photoTitleConflictsWithCredit(merged.title, merged.authors)) {
         merged.title = "";
         merged.subtitle = null;
@@ -593,6 +603,18 @@ export function ScanBookWorkspace({
     },
     [accessionNumber, entry.isbn13, fieldSources, isbn10, lastMetadata, manuallyEditedFields, notFoundState?.lookupStatus, toast]
   );
+
+  const handleUseExtractedTitle = (title: string) => {
+    if ([entry.author1, entry.auth2, entry.auth3].some((author) => sameBookIdentityText(author, title))) {
+      toast({ title: "Check the title and author", description: "The extracted title matches an author field.", variant: "warning" });
+      return;
+    }
+    setEntry((prev) => ({ ...prev, title }));
+    setManuallyEditedFields((prev) => new Set([...prev, "title"]));
+    setFormErrors((prev) => ({ ...prev, title: undefined }));
+    setVerificationStatus("pending_verification");
+    setShowForm(true);
+  };
 
   const handleSelectOnlineCandidate = React.useCallback(
     (candidate: SecondarySearchCandidate, extraction: OcrExtractionResult | null) => {
@@ -1324,12 +1346,11 @@ export function ScanBookWorkspace({
           return;
         }
 
-        const usableCandidates = (data.candidates ?? []).filter(
-          (c) => c.verdict !== "edition_mismatch"
-        );
+        const usableCandidates = (data.candidates ?? []).filter((c) => c.verdict !== "edition_mismatch");
         setTitleAuthorCandidates(usableCandidates.slice(0, 6));
 
-        const topCandidate = usableCandidates[0] ?? data.candidates?.[0] ?? null;
+        const topCandidate = usableCandidates.find((c) => c.mismatchReasons.length === 0 &&
+          (c.verdict === "exact_edition_match" || c.verdict === "partial_match"));
         let finalMeta = data.mergedMetadata ?? topCandidate?.metadata ?? null;
 
         if (!finalMeta) {
@@ -2151,18 +2172,14 @@ export function ScanBookWorkspace({
                     if (!rawScannedBarcode) setRawScannedBarcode(code);
                   }}
                   onApplyExtraction={handleApplyOcrExtraction}
+                  onUseExtractedTitle={handleUseExtractedTitle}
                   onSelectOnlineCandidate={handleSelectOnlineCandidate}
                   onSearchWithExtracted={(q, t) => {
-                    setNotFoundState((prev) => ({
-                      rawBarcode: prev?.rawBarcode ?? rawScannedBarcode ?? q,
-                      detectedFormat: prev?.detectedFormat ?? detectedFormat ?? "UNKNOWN",
-                      isIsbn: prev?.isIsbn ?? t === "isbn",
-                      lookupStatus: prev?.lookupStatus ?? "not_found",
-                      providerStatuses: prev?.providerStatuses ?? [],
-                      warnings: prev?.warnings ?? [],
-                      autoOpenPhotoFallback: false,
-                    }));
-                    setShowForm(true);
+                    if (t === "isbn") void handleBarcodeCaptured(q);
+                    else {
+                      preserveEditedNextRef.current = true;
+                      void handleTitleAuthorAiSearch(t === "title" ? { title: q } : { author: q });
+                    }
                   }}
                 />
               }
@@ -2247,6 +2264,7 @@ export function ScanBookWorkspace({
             void handleBarcodeCaptured(notFoundState.rawBarcode, notFoundState.detectedFormat)
           }
           onApplyOcrExtraction={handleApplyOcrExtraction}
+          onUseExtractedTitle={handleUseExtractedTitle}
           onSelectOnlineCandidate={handleSelectOnlineCandidate}
           onAiTitleAuthorSearch={(input) => void handleTitleAuthorAiSearch(input)}
           aiSearching={titleAuthorSearching}

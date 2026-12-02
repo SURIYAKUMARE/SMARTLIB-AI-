@@ -585,7 +585,7 @@ function extractSemanticTitleAuthorsAndRoles(pages: OcrPageInput[]): {
     ...pages.filter((p) => p.pageType === "copyright_page"),
   ];
 
-  const effectivePages = primaryPages.length > 0 ? primaryPages : pages;
+  const effectivePages = primaryPages;
 
   const classifiedPages = effectivePages.map((page) => ({ page, lines: buildClassifiedLines(page) }));
   const explicitAuthors = classifiedPages.flatMap(({ lines }) =>
@@ -621,12 +621,15 @@ function extractSemanticTitleAuthorsAndRoles(pages: OcrPageInput[]): {
     }
 
     if (
-      !chosenTitle &&
-      (page.pageType === "title_page" ||
-        page.pageType === "front_cover" ||
-        primaryPages.length === 0)
+      (!chosenTitle || chosenTitle.confidence === "low") &&
+      (page.pageType === "title_page" || page.pageType === "front_cover")
     ) {
-      const candidates = classified.filter(
+      const titleLabel = /^(?:book\s+title|title)\s*[:：]\s*(.+)$/iu;
+      const labeled = classified.find((line) => titleLabel.test(line.text));
+      const printedTitle = labeled?.text.match(titleLabel)?.[1];
+      const candidates = (labeled && printedTitle
+        ? [{ ...labeled, text: printedTitle }]
+        : classified).filter(
         (line) => line.role === "candidate" &&
           !/^(?:department\s+of|professor\b|head\s+of|(?:assistant|associate)\s+professor\b)|\binstitute\s+of\b/i.test(line.text) &&
           !photoTitleConflictsWithCredit(line.text, explicitAuthors)
@@ -634,8 +637,9 @@ function extractSemanticTitleAuthorsAndRoles(pages: OcrPageInput[]): {
       if (candidates.length === 1) {
         const only = candidates[0];
         const scores = scoreAuthorVsTitleLikelihood(only);
-        if (scores.authorScore >= 50 && scores.authorScore > scores.titleScore) continue;
+        if (!printedTitle && scores.authorScore >= 50 && scores.authorScore > scores.titleScore) continue;
         const split = splitTitleAndSubtitle(only.text);
+        chosenSubtitle = undefined;
         chosenTitle = {
           value: split.title,
           confidence: toConfidenceLevel(only.confidence),
@@ -716,6 +720,7 @@ function extractSemanticTitleAuthorsAndRoles(pages: OcrPageInput[]): {
         }
 
         const split = splitTitleAndSubtitle(rawTitleText, rawSubtitleText);
+        chosenSubtitle = undefined;
         chosenTitle = {
           value: split.title,
           confidence: ambiguousTitleAuthor
@@ -1186,6 +1191,23 @@ export function parseOcrBookPages(pages: OcrPageInput[]): OcrExtractionResult {
     suggestedTitleQuery: title?.value ?? "",
     suggestedAuthorQuery: finalAuthors[0] ?? "",
   };
+}
+
+export function parseEditedBookOcr(text: string, fallbackPage: OcrPageType): OcrExtractionResult {
+  const sections = text.split(/(?:^|\r?\n)\[(front_cover|back_cover|title_page|copyright_page|table_of_contents|last_page|purchase_invoice)\][ \t]*(?=\r?\n|$)/gi);
+  const pages: OcrPageInput[] = [];
+  if (sections[0]?.trim()) {
+    pages.push({ pageType: fallbackPage, text: sections[0], confidence: 85, rotationApplied: 0 });
+  }
+  for (let i = 1; i < sections.length; i += 2) {
+    pages.push({
+      pageType: sections[i].toLowerCase() as OcrPageType,
+      text: sections[i + 1] ?? "",
+      confidence: 85,
+      rotationApplied: 0,
+    });
+  }
+  return parseOcrBookPages(pages);
 }
 
 export function ocrExtractionToNormalizedMetadata(

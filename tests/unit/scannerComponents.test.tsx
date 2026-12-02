@@ -227,7 +227,9 @@ describe("Scanner & BookDetailsForm Components", () => {
       const url = String(input);
       if (url.includes("/api/books/analyze-images")) {
         return new Response(
-          JSON.stringify({ configured: true, extracted: { subjectName: "Other books", keywords: ["Other books"] } }),
+          JSON.stringify({ configured: true, extracted: {
+            title: "Joshua Bloch", authors: ["Effective Java"], subjectName: "Other books", keywords: ["Other books"],
+          } }),
           { status: 200 }
         );
       }
@@ -279,6 +281,7 @@ describe("Scanner & BookDetailsForm Components", () => {
 
     const onSelectCand = vi.fn();
     const onApply = vi.fn();
+    const onUseExtractedTitle = vi.fn();
     const fakeBlob = new Blob(["fake"], { type: "image/jpeg" });
     const fakeFile = new File([fakeBlob], "cover.jpg", { type: "image/jpeg" });
     const makeSlot = (pageType: PhotoSlotItem["pageType"]): PhotoSlotItem => ({
@@ -301,6 +304,7 @@ describe("Scanner & BookDetailsForm Components", () => {
         photos={[]}
         onPhotosChange={vi.fn()}
         onApplyExtraction={onApply}
+        onUseExtractedTitle={onUseExtractedTitle}
         onSearchWithExtracted={vi.fn()}
         onSelectOnlineCandidate={onSelectCand}
       />
@@ -316,6 +320,7 @@ describe("Scanner & BookDetailsForm Components", () => {
         photos={[makeSlot("front_cover"), makeSlot("back_cover")]}
         onPhotosChange={vi.fn()}
         onApplyExtraction={onApply}
+        onUseExtractedTitle={onUseExtractedTitle}
         onSearchWithExtracted={vi.fn()}
         onSelectOnlineCandidate={onSelectCand}
       />
@@ -338,6 +343,8 @@ describe("Scanner & BookDetailsForm Components", () => {
     expect(screen.getByText("Front Cover Captured")).toBeInTheDocument();
     expect(screen.getByText("Back Cover Captured")).toBeInTheDocument();
     expect(screen.getByText("Auto-filling Book Details")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Use Extracted Title" }));
+    expect(onUseExtractedTitle).toHaveBeenCalledWith("Effective Java");
     expect(mockFetch.mock.calls.some((c) => String(c[0]).includes("/api/books/search"))).toBe(true);
 
     rerender(

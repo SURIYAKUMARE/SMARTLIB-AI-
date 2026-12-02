@@ -192,17 +192,18 @@ export async function POST(request: Request) {
 
   const primaryExtracted: VisionExtractedPayload = {
     ...results[0],
-    title: verifiedNormalized.title || results[0].title,
-    subtitle: verifiedNormalized.subtitle ?? results[0].subtitle,
-    authors: verifiedNormalized.authors.length > 0 ? verifiedNormalized.authors : results[0].authors,
+    title: verifiedNormalized.title || null,
+    subtitle: verifiedNormalized.subtitle,
+    authors: verifiedNormalized.authors,
     publisherName: verifiedNormalized.publisher_name ?? results[0].publisherName,
     frontBackSameBook: !coverMismatchDetected,
     coverMismatchReason,
   };
 
+  const correctedFields = new Set(pass2.report.autoCorrectedFields.map(({ field }) => field));
   const conflictingFields = Array.from(
     new Set([
-      ...results.flatMap((r) => r.conflictingFields ?? []),
+      ...results.flatMap((r) => r.conflictingFields ?? []).filter((field) => !correctedFields.has(field)),
       ...pass2.report.issues
         .filter((i) => i.severity === "error" || i.severity === "warning")
         .map((i) => i.field),

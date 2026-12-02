@@ -97,6 +97,7 @@ export function BookNotFoundPanel({
   onRetrySearch,
   onSelectResult,
   onApplyOcrExtraction,
+  onUseExtractedTitle,
   onSelectOnlineCandidate,
   onAiTitleAuthorSearch,
   aiSearching = false,
@@ -120,6 +121,7 @@ export function BookNotFoundPanel({
   onRetrySearch: () => void;
   onSelectResult: (metadata: NormalizedBookMetadata, linkMapping: boolean) => void;
   onApplyOcrExtraction: (extraction: OcrExtractionResult) => void;
+  onUseExtractedTitle?: (title: string) => void;
   onSelectOnlineCandidate?: (
     candidate: SecondarySearchCandidate,
     extraction: OcrExtractionResult | null
@@ -329,6 +331,7 @@ export function BookNotFoundPanel({
           photos={photos}
           onPhotosChange={onPhotosChange}
           onApplyExtraction={onApplyOcrExtraction}
+          onUseExtractedTitle={onUseExtractedTitle}
           onSelectOnlineCandidate={onSelectOnlineCandidate}
           onSearchWithExtracted={(q, t) => {
             setShowAltSearch(true);
